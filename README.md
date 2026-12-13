@@ -35,6 +35,8 @@ Custom add-on patch bundle for YouTube, built on top of [Morphe Patches](https:/
 
 This repository is a fork of Morphe Patches. Upstream modifications by Morphe, along with their dates, can be found in the Git history; custom changes are on top of the 2.5.0 release commit.
 
+**Add as a patch source in Morphe Manager:** [morphe.software/add-source?github=foto-co-zvezdoy/morphe-patches-custom](https://morphe.software/add-source?github=foto-co-zvezdoy/morphe-patches-custom) or paste `github.com/foto-co-zvezdoy/morphe-patches-custom` in Sources → **+** → Remote.
+
 &nbsp;
 ## 🩹 Patches list
 

@@ -46,4 +46,57 @@ public class YandexDubAudioPlayerTest {
         assertFalse(YandexDubAudioPlayer.isAllowedMp3Url(""));
         assertFalse(YandexDubAudioPlayer.isAllowedMp3Url("not a url"));
     }
+
+    @Test
+    public void duckWatchdogNeverClearsWhilePlaying() {
+        assertFalse(YandexDubAudioPlayer.shouldClearDuckForWatchdog(true, false, 0, true));
+        assertFalse(YandexDubAudioPlayer.shouldClearDuckForWatchdog(true, false, 10_000, true));
+        assertFalse(YandexDubAudioPlayer.shouldClearDuckForWatchdog(true, false, 10_000, false));
+    }
+
+    @Test
+    public void duckWatchdogNeverClearsWhileBuffering() {
+        assertFalse(YandexDubAudioPlayer.shouldClearDuckForWatchdog(false, true, 10_000, true));
+    }
+
+    @Test
+    public void duckWatchdogNeverClearsBeforeFirstPlay() {
+        // Startup jitter: the dub has not been observed playing yet.
+        assertFalse(YandexDubAudioPlayer.shouldClearDuckForWatchdog(false, false, 10_000, false));
+    }
+
+    @Test
+    public void duckWatchdogClearsOnlyAfterThresholdOfSilentTicks() {
+        int silent = 0;
+        for (int i = 1; i <= 10; i++) {
+            silent = YandexDubAudioPlayer.nextDuckSilentTickCount(false, false, silent);
+            assertFalse("tick " + i + " is within the threshold",
+                    YandexDubAudioPlayer.shouldClearDuckForWatchdog(false, false, silent, true));
+        }
+        silent = YandexDubAudioPlayer.nextDuckSilentTickCount(false, false, silent);
+        assertTrue("11th consecutive silent tick exceeds the 10-tick threshold",
+                YandexDubAudioPlayer.shouldClearDuckForWatchdog(false, false, silent, true));
+    }
+
+    @Test
+    public void duckWatchdogCounterResetsOnResumeAndBuffering() {
+        int silent = 0;
+        for (int i = 0; i < 8; i++) {
+            silent = YandexDubAudioPlayer.nextDuckSilentTickCount(false, false, silent);
+        }
+        assertEquals(8, silent);
+
+        // Playback resumes: counter resets, a fresh full threshold is needed.
+        silent = YandexDubAudioPlayer.nextDuckSilentTickCount(true, false, silent);
+        assertEquals(0, silent);
+        assertFalse(YandexDubAudioPlayer.shouldClearDuckForWatchdog(false, false, silent, true));
+
+        for (int i = 0; i < 8; i++) {
+            silent = YandexDubAudioPlayer.nextDuckSilentTickCount(false, false, silent);
+        }
+        // Buffering also resets (existing freeze semantics keep the duck).
+        silent = YandexDubAudioPlayer.nextDuckSilentTickCount(false, true, silent);
+        assertEquals(0, silent);
+        assertFalse(YandexDubAudioPlayer.shouldClearDuckForWatchdog(false, true, silent, true));
+    }
 }

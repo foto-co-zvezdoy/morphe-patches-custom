@@ -13,17 +13,23 @@ import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.media.PlaybackParams;
-import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
-import java.util.Collections;
+import java.net.URL;
 import java.util.Locale;
-import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import app.morphe.extension.shared.Logger;
@@ -32,8 +38,11 @@ import app.morphe.extension.youtube.patches.PlayerVolumePatch;
 import app.morphe.extension.youtube.patches.VideoInformation;
 
 /**
- * Wrapper around {@link MediaPlayer} for streaming the Yandex translated MP3,
- * synchronized with the YouTube player (position, speed and pitch).
+ * Wrapper around {@link MediaPlayer} for the Yandex translated MP3, downloaded
+ * to a local cache file first (streaming playback of the URL made network
+ * underruns freeze/lag the dub while YouTube played on, and forced the level
+ * map builder to stream the same URL a second time), synchronized with the
+ * YouTube player (position, speed and pitch).
  * <p>
  * Dynamic ducking of the original audio is driven from here: while the dub plays,
  * a {@link YandexDuckController} is ticked every {@link #DUCK_TICK_MS} with the RMS
@@ -51,8 +60,19 @@ final class YandexDubAudioPlayer {
 
     private static final int DUCK_TICK_MS = 25;
     private static final float DUCK_APPLY_EPSILON = 0.001f;
+    /**
+     * Duck watchdog threshold in ticks: 10 ticks at {@link #DUCK_TICK_MS} is
+     * ~250ms of the dub silently not playing after it had been playing.
+     * Shorter stalls must not flap the duck; longer ones mean the player is
+     * stuck (focus/noisy/output loss) and the ducked-to-silence original
+     * must be restored instead of leaving total silence.
+     */
+    private static final int DUCK_WATCHDOG_THRESHOLD_TICKS = 10;
     private static final float MAX_PLAYBACK_SPEED = 8.0f;
     private static final float MIN_PLAYBACK_SPEED = 0.25f;
+    private static final int DOWNLOAD_CONNECT_TIMEOUT_MS = 15_000;
+    private static final int DOWNLOAD_READ_TIMEOUT_MS = 30_000;
+    private static final int DOWNLOAD_BUFFER_BYTES = 8192;
 
     private final Handler duckHandler = new Handler(Looper.getMainLooper());
     private final YandexDuckController duckController = new YandexDuckController();
@@ -61,7 +81,8 @@ final class YandexDubAudioPlayer {
 
     @Nullable
     private MediaPlayer mediaPlayer;
-    private int generation;
+    /** Also read by the download thread, hence volatile. */
+    private volatile int generation;
     private boolean prepared;
     private boolean shouldPlay;
     private boolean buffering;
@@ -75,14 +96,33 @@ final class YandexDubAudioPlayer {
     private boolean firstStartNotified;
     private float lastAppliedDuckMultiplier = 1.0f;
     private int duckTickGeneration = -1;
+    private int duckSilentTicks;
+    private boolean duckHasPlayed;
+    private boolean duckWatchdogCleared;
     @Nullable
     private YandexLevelMapBuilder levelMapBuilder;
+
+    // Download state (cache file on disk). The completed cache file is kept
+    // across release(); only an in-progress temp file is ever deleted.
+    @Nullable
+    private ExecutorService downloadExecutor;
+    @Nullable
+    private Future<?> downloadFuture;
+    @Nullable
+    private AtomicBoolean downloadCancelled;
+    @Nullable
+    private volatile HttpURLConnection downloadConnection;
+    @Nullable
+    private File downloadingTempFile;
+    @Nullable
+    private File currentCacheFile;
 
     private final Runnable duckTickRunnable = this::duckTick;
 
     void playUrl(
             Context context,
             String mp3Url,
+            @Nullable String cacheKey,
             boolean startImmediately,
             @Nullable Runnable onPlaybackStarted,
             @Nullable Runnable onCompletion,
@@ -108,22 +148,54 @@ final class YandexDubAudioPlayer {
             return;
         }
 
+        File cacheDir = context.getCacheDir();
+        if (cacheDir == null) {
+            YandexVotLogger.log("DubPlayer: no cache dir available");
+            errorCallback.onError(str("morphe_yandex_vot_error_network"));
+            return;
+        }
+        File cacheFile = YandexDubCache.cacheFileFor(cacheDir, cacheKey, mp3Url);
+        File tempFile = YandexDubCache.tempFileFor(cacheFile, gen);
+        currentCacheFile = cacheFile;
+        downloadingTempFile = tempFile;
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        downloadCancelled = cancelled;
+
+        if (YandexDubCache.isValidCacheFile(cacheFile)) {
+            // Already downloaded (e.g. same video revisited): play with no network.
+            YandexVotLogger.log("DubPlayer cache hit: " + cacheFile.getName());
+            startPlayerWithFile(cacheFile, gen, errorCallback);
+        } else {
+            startDownload(cacheDir, cacheFile, tempFile, mp3Url, gen, cancelled, errorCallback);
+        }
+    }
+
+    private void startPlayerWithFile(File cacheFile, int gen, ErrorCallback errorCallback) {
         MediaPlayer player = new MediaPlayer();
         this.mediaPlayer = player;
 
         try {
+            // USAGE_MEDIA (not USAGE_ASSISTANCE_NAVIGATION_GUIDANCE): the dub
+            // must land in the media stream so it follows media volume and
+            // routes to A2DP/wired headphones like any media playback. The
+            // navigation-guidance usage can be routed to a speech/SCO path
+            // instead, which is silent on some Bluetooth headsets.
+            // No audio focus is requested (as before): the dub is meant to
+            // play simultaneously with the ducked original, and an exclusive
+            // focus request would pause/mute YouTube; USAGE_MEDIA alone gives
+            // the correct routing.
             player.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build());
 
-            Map<String, String> headers = Collections.singletonMap("User-Agent", YandexVotClient.USER_AGENT);
-            player.setDataSource(context, Uri.parse(mp3Url), headers);
+            player.setDataSource(cacheFile.getAbsolutePath());
 
-            // Build the RMS map in parallel with prepare: streaming decode of the same URL.
+            // Build the RMS map in parallel with prepare, from the same local
+            // file: one network pass total instead of two concurrent streams.
             YandexLevelMapBuilder builder = new YandexLevelMapBuilder();
             levelMapBuilder = builder;
-            builder.buildAsync(mp3Url, headers);
+            builder.buildAsyncFromFile(cacheFile.getAbsolutePath());
 
             player.setOnInfoListener((mp, what, extra) -> {
                 if (gen != generation || mediaPlayer != mp) return false;
@@ -185,6 +257,136 @@ final class YandexDubAudioPlayer {
             release();
             errorCallback.onError(str("morphe_yandex_vot_error_playback",
                     "0", ex.getClass().getSimpleName()));
+        }
+    }
+
+    /**
+     * Downloads the dub on a dedicated daemon thread (never the main thread),
+     * streamed into the generation-tagged temp file and atomically renamed to
+     * the cache file on success. Cancellation (release / new video) sets the
+     * flag, disconnects the connection and deletes only the temp file; a
+     * completed cache file is never touched here.
+     */
+    private void startDownload(File cacheDir, File cacheFile, File tempFile, String mp3Url,
+                               int gen, AtomicBoolean cancelled, ErrorCallback errorCallback) {
+        ExecutorService exec = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "Morphe-YandexVOT-DubDownload");
+            thread.setDaemon(true);
+            return thread;
+        });
+        downloadExecutor = exec;
+        downloadFuture = exec.submit(() -> {
+            boolean success;
+            try {
+                YandexDubCache.sweep(cacheDir, System.currentTimeMillis());
+                success = downloadToTemp(mp3Url, tempFile, cacheFile, gen, cancelled);
+            } catch (Throwable ex) {
+                if (!cancelled.get()) {
+                    Logger.printException(() -> "YandexDubAudioPlayer download failure", ex);
+                }
+                success = false;
+            } finally {
+                exec.shutdown();
+            }
+            if (cancelled.get() || gen != generation) {
+                return;
+            }
+            final boolean downloadSuccess = success;
+            // Hand the result back to the main thread; MediaPlayer setup and
+            // all existing listeners/callbacks stay main-thread confined.
+            duckHandler.post(() -> {
+                if (cancelled.get() || gen != generation) return;
+                downloadingTempFile = null;
+                if (downloadSuccess) {
+                    startPlayerWithFile(cacheFile, gen, errorCallback);
+                } else {
+                    YandexVotLogger.log("DubPlayer download failed");
+                    release();
+                    errorCallback.onError(str("morphe_yandex_vot_error_network"));
+                }
+            });
+        });
+    }
+
+    /**
+     * Streams {@code mp3Url} into {@code tempFile} and renames it onto
+     * {@code cacheFile}. Returns false (temp deleted) on any network error,
+     * size mismatch against Content-Length, or cancellation.
+     */
+    private boolean downloadToTemp(String mp3Url, File tempFile, File cacheFile,
+                                    int gen, AtomicBoolean cancelled) {
+        HttpURLConnection conn = null;
+        boolean success = false;
+        long written = 0L;
+        try {
+            conn = (HttpURLConnection) new URL(mp3Url).openConnection();
+            downloadConnection = conn;
+            conn.setConnectTimeout(DOWNLOAD_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(DOWNLOAD_READ_TIMEOUT_MS);
+            conn.setRequestProperty("User-Agent", YandexVotClient.USER_AGENT);
+            conn.setInstanceFollowRedirects(true);
+            YandexVotLogger.log("DubPlayer download start: " + tempFile.getName());
+            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+                YandexVotLogger.log("DubPlayer download HTTP " + conn.getResponseCode());
+                return false;
+            }
+            long expected = conn.getContentLengthLong();
+            byte[] buffer = new byte[DOWNLOAD_BUFFER_BYTES];
+            try (InputStream in = conn.getInputStream();
+                 OutputStream out = new FileOutputStream(tempFile)) {
+                int read;
+                while ((read = in.read(buffer)) >= 0) {
+                    if (cancelled.get() || gen != generation || Thread.currentThread().isInterrupted()) {
+                        return false;
+                    }
+                    if (read > 0) {
+                        out.write(buffer, 0, read);
+                        written += read;
+                    }
+                }
+                out.flush();
+            }
+            if (cancelled.get() || gen != generation) {
+                return false;
+            }
+            if (written <= 0L || (expected >= 0L && written != expected)) {
+                YandexVotLogger.log("DubPlayer download size mismatch: written=" + written
+                        + " expected=" + expected);
+                return false;
+            }
+            // Same-directory rename is atomic; a stale (invalid) cache file is
+            // replaced rather than merged with.
+            if (cacheFile.exists() && !cacheFile.delete()) {
+                return false;
+            }
+            if (!tempFile.renameTo(cacheFile)) {
+                return false;
+            }
+            success = true;
+            YandexVotLogger.log("DubPlayer download done: " + written + " bytes");
+            return true;
+        } catch (Throwable ex) {
+            if (!cancelled.get() && gen == generation) {
+                Logger.printException(() -> "YandexDubAudioPlayer downloadToTemp failure", ex);
+            }
+            return false;
+        } finally {
+            if (downloadConnection == conn) {
+                downloadConnection = null;
+            }
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!success) {
+                // Only the partial temp file: never the completed cache file.
+                try {
+                    tempFile.delete();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -265,6 +467,7 @@ final class YandexDubAudioPlayer {
     void release() {
         Utils.verifyOnMainThread();
         generation++;
+        cancelDownload();
         prepared = false;
         shouldPlay = false;
         buffering = false;
@@ -290,6 +493,47 @@ final class YandexDubAudioPlayer {
         }
     }
 
+    /**
+     * Cancels an in-flight download: flags and disconnects it (a blocked socket
+     * read does not respond to interruption alone), interrupts the worker and
+     * deletes only the partial temp file. A completed cache file in
+     * {@link #currentCacheFile} is deliberately kept for the next visit.
+     */
+    private void cancelDownload() {
+        AtomicBoolean cancelled = downloadCancelled;
+        downloadCancelled = null;
+        if (cancelled != null) {
+            cancelled.set(true);
+        }
+        HttpURLConnection conn = downloadConnection;
+        downloadConnection = null;
+        if (conn != null) {
+            try {
+                conn.disconnect();
+            } catch (Throwable ignored) {
+            }
+        }
+        Future<?> task = downloadFuture;
+        downloadFuture = null;
+        if (task != null) {
+            task.cancel(true);
+        }
+        ExecutorService exec = downloadExecutor;
+        downloadExecutor = null;
+        if (exec != null) {
+            exec.shutdownNow();
+        }
+        File temp = downloadingTempFile;
+        downloadingTempFile = null;
+        currentCacheFile = null;
+        if (temp != null) {
+            try {
+                temp.delete();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private void startInternal(MediaPlayer mp, String reason) {
         try {
             mp.setVolume(1.0f, 1.0f);
@@ -297,7 +541,21 @@ final class YandexDubAudioPlayer {
                 mp.start();
                 YandexVotLogger.log("DubPlayer MediaPlayer.start() executed: " + reason);
             }
+        } catch (Throwable ex) {
+            // A failed start must never leave ducking running (or a stale duck
+            // applied) over a silent dub.
+            Logger.printException(() -> "YandexDubAudioPlayer startInternal failure", ex);
+            stopDuckingAndClear();
+            return;
+        }
+        try {
             startDucking();
+        } catch (Throwable ex) {
+            Logger.printException(() -> "YandexDubAudioPlayer startDucking failure", ex);
+            stopDuckingAndClear();
+            return;
+        }
+        try {
             if (!firstStartNotified) {
                 firstStartNotified = true;
                 Runnable cb = onPlaybackStartedCallback;
@@ -306,7 +564,7 @@ final class YandexDubAudioPlayer {
                 }
             }
         } catch (Throwable ex) {
-            Logger.printException(() -> "YandexDubAudioPlayer startInternal failure", ex);
+            Logger.printException(() -> "YandexDubAudioPlayer startInternal callback failure", ex);
         }
     }
 
@@ -320,6 +578,11 @@ final class YandexDubAudioPlayer {
         duckController.setTargetDuck(YandexVotSettings.getDuckVolumeFraction());
         duckController.start();
         lastAppliedDuckMultiplier = 1.0f;
+        duckSilentTicks = 0;
+        // Not "has played" until a tick actually observes playback: this is
+        // what keeps the watchdog from firing during startup jitter.
+        duckHasPlayed = false;
+        duckWatchdogCleared = false;
         duckTickGeneration = generation;
         duckHandler.removeCallbacks(duckTickRunnable);
         duckHandler.post(duckTickRunnable);
@@ -329,6 +592,9 @@ final class YandexDubAudioPlayer {
         duckHandler.removeCallbacks(duckTickRunnable);
         duckController.stopAndClear();
         duckTickGeneration = -1;
+        duckSilentTicks = 0;
+        duckHasPlayed = false;
+        duckWatchdogCleared = false;
         lastAppliedDuckMultiplier = 1.0f;
         clearDuckMultiplier();
     }
@@ -339,8 +605,36 @@ final class YandexDubAudioPlayer {
         }
         duckHandler.postDelayed(duckTickRunnable, DUCK_TICK_MS);
         try {
+            // Watchdog: the tick loop is gated by shouldPlay/prepared, not by
+            // the player actually sounding. If the player silently stopped
+            // (output lost, focus, start failure) the duck must be cleared
+            // instead of leaving the original muted under a silent dub.
+            MediaPlayer mp = mediaPlayer;
+            boolean actuallyPlaying = mp != null && mp.isPlaying();
+            duckSilentTicks = nextDuckSilentTickCount(actuallyPlaying, buffering, duckSilentTicks);
+            if (actuallyPlaying) {
+                duckHasPlayed = true;
+                duckWatchdogCleared = false;
+            }
+            if (shouldClearDuckForWatchdog(actuallyPlaying, buffering,
+                    duckSilentTicks, duckHasPlayed)) {
+                if (!duckWatchdogCleared) {
+                    duckWatchdogCleared = true;
+                    YandexVotLogger.log("Duck watchdog cleared duck: dub not playing");
+                }
+                // Stop ducking only; the session survives and the next
+                // start/PLAYING resume restarts ducking via startInternal.
+                stopDuckingAndClear();
+                duckWatchdogCleared = true;
+                return;
+            }
             if (buffering) {
                 // Frozen during buffering: keep the last multiplier, do not clear it.
+                return;
+            }
+            if (!actuallyPlaying) {
+                // Briefly not sounding (below the watchdog threshold): do not
+                // advance the duck ramp on a stale position.
                 return;
             }
             // The dub position drives the level index; an unknown position skips the
@@ -434,6 +728,31 @@ final class YandexDubAudioPlayer {
         } catch (Throwable ex) {
             Logger.printException(() -> "YandexDubAudioPlayer setPlaybackParams failure", ex);
         }
+    }
+
+    /**
+     * Next consecutive silent-tick count for the duck watchdog: playing or
+     * buffering resets it (buffered playback is a known, transient freeze
+     * where the existing logic keeps the last duck multiplier), anything
+     * else increments it.
+     */
+    static int nextDuckSilentTickCount(boolean actuallyPlaying, boolean buffering,
+                                       int currentSilentTicks) {
+        if (actuallyPlaying || buffering) return 0;
+        return Math.max(0, currentSilentTicks) + 1;
+    }
+
+    /**
+     * Pure watchdog decision: clear the duck only when the dub was actually
+     * playing before, has now been silent for more than
+     * {@link #DUCK_WATCHDOG_THRESHOLD_TICKS} consecutive ticks, and is not
+     * merely buffering. Playing never clears; pre-first-play startup never
+     * clears.
+     */
+    static boolean shouldClearDuckForWatchdog(boolean actuallyPlaying, boolean buffering,
+                                              int consecutiveSilentTicks, boolean hasPlayedBefore) {
+        return hasPlayedBefore && !actuallyPlaying && !buffering
+                && consecutiveSilentTicks > DUCK_WATCHDOG_THRESHOLD_TICKS;
     }
 
     static float clampSpeed(float speed) {

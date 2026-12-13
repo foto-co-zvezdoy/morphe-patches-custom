@@ -48,8 +48,9 @@ public final class YandexVotManager {
 
     private static final long INITIAL_SYNC_DELAY_MS = 1_000L;
     private static final long INITIAL_SYNC_THRESHOLD_MS = 450L;
-    private static final long SEEK_DESYNC_THRESHOLD_MS = 600L;
-    private static final long SEEK_COOLDOWN_MS = 3_000L;
+    // Hard-seek / drift / freeze thresholds live in YandexSyncController:
+    // drift up to its HARD_SEEK_THRESHOLD_MS is corrected by playback speed
+    // only (no audible seekTo gaps), beyond it one rate-limited seek is made.
 
     /** Yandex rejects or stalls on very long uploads; cap the supported video length. */
     static final long MAX_VIDEO_DURATION_MS = 4L * 60L * 60L * 1000L;
@@ -58,6 +59,7 @@ public final class YandexVotManager {
 
     private static final YandexVotClient client = new YandexVotClient();
     private static final YandexDubAudioPlayer audioPlayer = new YandexDubAudioPlayer();
+    private static final YandexSyncController syncController = new YandexSyncController();
     private static final Map<String, CachedMp3Url> mp3UrlCache = new ConcurrentHashMap<>();
     private static final Set<Runnable> stateCallbacks = new CopyOnWriteArraySet<>();
 
@@ -66,7 +68,8 @@ public final class YandexVotManager {
     private static volatile String currentVideoId;
     private static volatile boolean pausedByYandex;
     private static volatile boolean pendingAutoPause;
-    private static long lastSeekTimestampMs;
+    /** Dub was paused by the sync controller because YouTube is buffering. */
+    private static volatile boolean autoPausedByBuffering;
     private static long lastVideoTimeMs = -1L;
     private static int playbackGeneration;
     private static boolean initialSyncCheckPending;
@@ -156,31 +159,71 @@ public final class YandexVotManager {
                 return;
             }
 
-            if (videoTimeMs <= 0L || videoTimeMs == lastVideoTimeMs) {
+            if (videoTimeMs <= 0L) {
                 return;
             }
+            // Deliberately also feed unchanged positions: the sync controller
+            // needs repeated same-position ticks to detect YouTube buffering.
             lastVideoTimeMs = videoTimeMs;
 
-            audioPlayer.setPlaybackParameters(
-                    VideoInformation.getPlaybackSpeed(),
-                    VideoInformation.getPlaybackAudioPitch()
-            );
-
-            if (!audioPlayer.isPlaying()) return;
-
-            long now = System.currentTimeMillis();
-            if (now - lastSeekTimestampMs < SEEK_COOLDOWN_MS) return;
+            float baseSpeed = VideoInformation.getPlaybackSpeed();
+            float pitch = VideoInformation.getPlaybackAudioPitch();
 
             long playerPos = audioPlayer.getCurrentPositionMs();
-            if (playerPos >= 0L) {
-                long diff = Math.abs(videoTimeMs - playerPos);
-                if (diff > SEEK_DESYNC_THRESHOLD_MS) {
-                    lastSeekTimestampMs = now;
-                    audioPlayer.seekTo(videoTimeMs, "videoTimeChanged desync=" + diff + "ms");
-                }
+            if (playerPos < 0L && !autoPausedByBuffering) {
+                // Dub position unknown (not prepared yet): skip sync this tick.
+                audioPlayer.setPlaybackParameters(baseSpeed, pitch);
+                return;
             }
+
+            boolean videoPlaying = VideoState.getCurrent() == VideoState.PLAYING;
+            boolean dubPlaying = audioPlayer.isPlaying();
+            // While auto-paused for buffering the dub reports not-playing, but
+            // ticks must still reach the controller so it can emit the resume
+            // when the video position moves again.
+            YandexSyncController.Decision decision = syncController.onTick(
+                    videoTimeMs, playerPos, baseSpeed, videoPlaying, dubPlaying,
+                    SystemClock.uptimeMillis());
+            applySyncDecision(decision, pitch);
         } catch (Throwable ex) {
             Logger.printException(() -> "videoTimeChanged failure", ex);
+        }
+    }
+
+    /**
+     * Applies one sync-controller decision. Speed correction goes through the
+     * player's de-duplicating {@code setPlaybackParameters}; a hard seek is
+     * the rare controller-approved case, and the buffering pause/resume pair
+     * mirrors the controller's own buffering-paused state in
+     * {@link #autoPausedByBuffering} (only our own pause is auto-resumed).
+     */
+    private static void applySyncDecision(YandexSyncController.Decision decision, float pitch) {
+        switch (decision.type) {
+            case NORMAL:
+            case CORRECT:
+                audioPlayer.setPlaybackParameters(decision.speed, pitch);
+                break;
+            case HARD_SEEK:
+                audioPlayer.setPlaybackParameters(decision.speed, pitch);
+                audioPlayer.seekTo(decision.targetPositionMs,
+                        "sync HARD_SEEK drift=" + decision.driftMs + "ms");
+                break;
+            case PAUSE_FOR_BUFFERING:
+                YandexVotLogger.log("Sync: YouTube buffering freeze detected, pausing dub");
+                audioPlayer.setPlaybackParameters(decision.speed, pitch);
+                autoPausedByBuffering = true;
+                audioPlayer.pause("sync PAUSE_FOR_BUFFERING");
+                break;
+            case RESUME_AFTER_BUFFERING:
+                YandexVotLogger.log("Sync: video moving again, resuming dub");
+                audioPlayer.setPlaybackParameters(decision.speed, pitch);
+                if (autoPausedByBuffering) {
+                    autoPausedByBuffering = false;
+                    audioPlayer.start("sync RESUME_AFTER_BUFFERING");
+                }
+                break;
+            default:
+                break;
         }
     }
 
@@ -219,21 +262,25 @@ public final class YandexVotManager {
                             VideoInformation.getPlaybackSpeed(),
                             VideoInformation.getPlaybackAudioPitch()
                     );
-                    long liveTime = VideoInformation.getVideoTime();
-                    if (liveTime > 0L) {
-                        // Sync to the live position on every resume, not only past a
-                        // threshold: drift accumulated while paused must not persist.
-                        lastSeekTimestampMs = System.currentTimeMillis();
-                        audioPlayer.seekTo(liveTime, "VideoState.PLAYING");
-                    }
+                    // No seek here anymore: an unconditional seekTo on every
+                    // resume caused an audible gap mid-word. Re-baseline the
+                    // sync controller at the live position instead; drift
+                    // accumulated while paused is corrected by speed on the
+                    // following ticks (hard seek only beyond its threshold).
+                    syncController.rebase(
+                            Math.max(0L, VideoInformation.getVideoTime()),
+                            SystemClock.uptimeMillis());
+                    autoPausedByBuffering = false;
                     audioPlayer.start("VideoState.PLAYING");
                     break;
                 case PAUSED:
+                    autoPausedByBuffering = false;
                     audioPlayer.pause("VideoState.PAUSED");
                     break;
                 case RECOVERABLE_ERROR:
                     // Transient player error: pause the dub (clearing the duck) but
                     // keep the session so a following PLAYING resumes it.
+                    autoPausedByBuffering = false;
                     audioPlayer.pause("VideoState.RECOVERABLE_ERROR");
                     break;
                 case ENDED:
@@ -458,7 +505,8 @@ public final class YandexVotManager {
         }
 
         setState(State.ACTIVE);
-        lastSeekTimestampMs = System.currentTimeMillis();
+        syncController.reset();
+        autoPausedByBuffering = false;
         final int sessionGen = ++playbackGeneration;
         initialSyncCheckPending = true;
         boolean isPlaying = forcePlay || VideoState.getCurrent() == VideoState.PLAYING;
@@ -466,10 +514,10 @@ public final class YandexVotManager {
         audioPlayer.playUrl(
                 context,
                 mp3Url,
+                cacheKey,
                 isPlaying,
                 () -> {
                     if (state != State.ACTIVE || sessionGen != playbackGeneration) return;
-                    lastSeekTimestampMs = System.currentTimeMillis();
                     Utils.runOnMainThreadDelayed(() -> performInitialSyncCheck(sessionGen), INITIAL_SYNC_DELAY_MS);
                 },
                 () -> Utils.runOnMainThread(() -> {
@@ -499,8 +547,14 @@ public final class YandexVotManager {
         if (liveTime > 0L && playerPos >= 0L) {
             long diff = Math.abs(liveTime - playerPos);
             if (diff > INITIAL_SYNC_THRESHOLD_MS) {
-                lastSeekTimestampMs = System.currentTimeMillis();
-                audioPlayer.seekTo(liveTime, "initial 1s sync correction desync=" + diff + "ms");
+                // Route through the sync controller (one decision, no direct
+                // seek): moderate drift is speed-corrected, and only drift
+                // beyond its hard-seek threshold seeks - at most once here.
+                float pitch = VideoInformation.getPlaybackAudioPitch();
+                YandexSyncController.Decision decision = syncController.onTick(
+                        liveTime, playerPos, VideoInformation.getPlaybackSpeed(),
+                        true, true, SystemClock.uptimeMillis());
+                applySyncDecision(decision, pitch);
             }
         }
     }
@@ -519,7 +573,8 @@ public final class YandexVotManager {
         } catch (Throwable ex) {
             Logger.printException(() -> "YandexVotManager audioPlayer release failure", ex);
         }
-        lastSeekTimestampMs = 0L;
+        syncController.reset();
+        autoPausedByBuffering = false;
         lastVideoTimeMs = -1L;
         playbackGeneration++;
         initialSyncCheckPending = false;

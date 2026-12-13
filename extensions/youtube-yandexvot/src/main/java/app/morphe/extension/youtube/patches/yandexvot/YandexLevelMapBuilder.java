@@ -26,8 +26,9 @@ import app.morphe.extension.shared.Logger;
 
 /**
  * Builds the RMS level map of the dubbed audio for dynamic ducking in the
- * background by streaming-decoding the dub URL (no download, no resampling, no
- * WAV). The decode loop skeleton is reused from the YandexAudioUploader transcode.
+ * background by decoding the locally downloaded dub file (no resampling, no
+ * WAV; a URL source remains only for compatibility). The decode loop skeleton
+ * is reused from the YandexAudioUploader transcode.
  * <p>
  * Frontier publication: the writer appends one level byte per {@link #WINDOW_MS}
  * window to {@link #levels} and only then publishes the new count in
@@ -67,6 +68,22 @@ final class YandexLevelMapBuilder {
      * streaming and no downloaded file is needed for the analysis.
      */
     void buildAsync(String url, @Nullable Map<String, String> headers) {
+        buildAsyncInternal(url, headers, null);
+    }
+
+    /**
+     * Starts building the map from a locally downloaded dub file on a dedicated
+     * daemon thread. This is the normal path now: the dub file is downloaded
+     * once and both playback and this analysis read it from disk, so there is
+     * only one network pass over the dub URL.
+     */
+    void buildAsyncFromFile(String filePath) {
+        buildAsyncInternal(null, null, filePath);
+    }
+
+    private void buildAsyncInternal(@Nullable String url,
+                                    @Nullable Map<String, String> headers,
+                                    @Nullable String filePath) {
         cancelInternal();
         // cancelInternal() sets the flag; a fresh build must start un-cancelled,
         // otherwise analyze() returns at its first loop check and no windows
@@ -83,7 +100,7 @@ final class YandexLevelMapBuilder {
         executor = exec;
         future = exec.submit(() -> {
             try {
-                analyze(url, headers);
+                analyze(url, headers, filePath);
             } finally {
                 exec.shutdown();
             }
@@ -135,14 +152,17 @@ final class YandexLevelMapBuilder {
         return (int) index;
     }
 
-    private void analyze(String url, @Nullable Map<String, String> headers) {
+    private void analyze(@Nullable String url, @Nullable Map<String, String> headers,
+                         @Nullable String filePath) {
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec codec = null;
         // Writer-owned growable buffer; published through `levels` per window.
         byte[] buffer = new byte[INITIAL_CAPACITY];
         int written = 0;
         try {
-            if (headers != null) {
+            if (filePath != null) {
+                extractor.setDataSource(filePath);
+            } else if (headers != null) {
                 extractor.setDataSource(url, headers);
             } else {
                 extractor.setDataSource(url);

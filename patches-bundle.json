@@ -1,7 +1,7 @@
 {
   "created_at": "2026-12-13T15:30:00Z",
   "description": "Custom Morphe add-on patches: Yandex VOT voice-over translation with dynamic ducking, Hide Watched Videos, Smart Utils. Requires the official Morphe Patches applied alongside.",
-  "download_url": "https://github.com/foto-co-zvezdoy/morphe-patches-custom/releases/download/v2.5.0-custom.1/patches-2.5.0.mpp",
+  "download_url": "https://github.com/foto-co-zvezdoy/morphe-patches-custom/releases/download/v2.5.0-custom.2/patches-2.5.0.mpp",
   "signature_download_url": "",
   "version": "2.5.0",
   "public_key": ""

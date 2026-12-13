@@ -30,7 +30,7 @@ jobs:
       - name: Read bundle version
         shell: bash
         run: |
-          version="$(grep '^version=' gradle.properties | cut -d= -f2)"
+          version="$(grep -E '^version[[:space:]]*=' gradle.properties | cut -d= -f2 | tr -d '[:space:]')"
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       # MORPHE_SIGNING_KEY is optional: without it the bundle is built unsigned

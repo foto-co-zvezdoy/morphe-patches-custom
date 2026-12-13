@@ -104,11 +104,86 @@ public class YandexSyncControllerTest {
         YandexSyncController.Decision after = tick(controller, 20_300L, 20_000L, 1.0f, true, true, 900L);
         assertFalse(after.type == YandexSyncController.DecisionType.HARD_SEEK);
 
-        // A second jump inside the 3s cooldown is speed-corrected, not sought.
-        YandexSyncController.Decision second = tick(controller, 30_000L, 20_300L, 1.0f, true, true, 1_200L);
+        // A second jump inside the 3s cooldown (drift <= 5000ms, so no bypass)
+        // is speed-corrected, not sought.
+        YandexSyncController.Decision second = tick(controller, 24_000L, 20_300L, 1.0f, true, true, 1_200L);
         assertFalse(second.type == YandexSyncController.DecisionType.HARD_SEEK);
         assertEquals(YandexSyncController.DecisionType.CORRECT, second.type);
         assertEquals(1.25f, second.speed, 0.001f);
+    }
+
+    @Test
+    public void userSeekFarBeyondCooldownBypassDriftSeeksInsideCooldown() {
+        // Regression: a user seek with |drift| > 5000ms bypasses the 3s
+        // cooldown (only drift-driven seeks keep it).
+        YandexSyncController controller = new YandexSyncController();
+        tick(controller, 10_000L, 10_000L, 1.0f, true, true, 0L);
+        YandexSyncController.Decision first = tick(controller, 20_000L, 10_300L, 1.0f, true, true, 300L);
+        assertEquals(YandexSyncController.DecisionType.HARD_SEEK, first.type);
+
+        // 300ms later (deep inside the cooldown) another far user jump.
+        YandexSyncController.Decision bypass = tick(controller, 35_000L, 20_300L, 1.0f, true, true, 600L);
+        assertEquals("far user seek must bypass the cooldown",
+                YandexSyncController.DecisionType.HARD_SEEK, bypass.type);
+        assertEquals(35_000L, bypass.targetPositionMs);
+    }
+
+    @Test
+    public void speedChangeTickDoesNotTriggerUserSeek() {
+        // Regression: a base-speed change mid-interval must not be mistaken
+        // for a user seek. At 8x the video legitimately advances 6000ms in a
+        // 2000ms gap while the recorded previous speed was 1x.
+        YandexSyncController controller = new YandexSyncController();
+        tick(controller, 10_000L, 10_000L, 1.0f, true, true, 0L);
+        YandexSyncController.Decision d = tick(controller, 16_000L, 16_000L, 8.0f, true, true, 2_000L);
+        assertFalse("speed-change tick must not hard-seek",
+                d.type == YandexSyncController.DecisionType.HARD_SEEK);
+        assertEquals(-1L, d.targetPositionMs);
+    }
+
+    @Test
+    public void userSeekThresholdScalesAtEightX() {
+        // Pure helpers: expected delta at 8x over 2000ms is 16000ms, threshold
+        // scales to max(1500, 0.2*16000) = 3200ms.
+        assertEquals(3200.0,
+                YandexSyncController.userSeekThresholdMs(2_000L, 8.0f, 8.0f), 0.0);
+        assertEquals(1500.0,
+                YandexSyncController.userSeekThresholdMs(300L, 1.0f, 1.0f), 0.0);
+        // Range logic: 6000ms over 2000ms is fully explained between 1x and 8x.
+        assertEquals(0.0,
+                YandexSyncController.unexplainedJumpMs(6_000L, 2_000L, 1.0f, 8.0f), 0.0);
+        assertEquals(2_000.0,
+                YandexSyncController.unexplainedJumpMs(18_000L, 2_000L, 8.0f, 8.0f), 0.0);
+
+        // Behavioural: 2000ms of unexplained movement at 8x stays under the
+        // scaled threshold, so no user-seek hard seek fires.
+        YandexSyncController controller = new YandexSyncController();
+        tick(controller, 10_000L, 10_000L, 8.0f, true, true, 0L);
+        YandexSyncController.Decision d = tick(controller, 28_000L, 26_000L, 8.0f, true, true, 2_000L);
+        assertFalse("sub-threshold unexplained jump at 8x must not hard-seek",
+                d.type == YandexSyncController.DecisionType.HARD_SEEK);
+    }
+
+    @Test
+    public void resumeAfterBufferingWithLargeDriftHardSeeksWithResume() {
+        // Regression: resuming after buffering with |drift| > 2500ms must emit
+        // HARD_SEEK (carrying resumeAfterSeek) in the same tick, not a plain
+        // resume at the stale dub position.
+        YandexSyncController controller = new YandexSyncController();
+        tick(controller, 10_000L, 10_000L, 1.0f, true, true, 0L);
+        tick(controller, 10_000L, 10_500L, 1.0f, true, true, 500L);
+        tick(controller, 10_000L, 11_000L, 1.0f, true, true, 1_000L);
+        YandexSyncController.Decision pause =
+                tick(controller, 10_000L, 11_500L, 1.0f, true, true, 2_000L);
+        assertEquals(YandexSyncController.DecisionType.PAUSE_FOR_BUFFERING, pause.type);
+
+        YandexSyncController.Decision resume =
+                tick(controller, 15_000L, 11_500L, 1.0f, true, false, 3_000L);
+        assertEquals(YandexSyncController.DecisionType.HARD_SEEK, resume.type);
+        assertEquals(15_000L, resume.targetPositionMs);
+        assertTrue("resume hard seek must tell the caller to restart the dub",
+                resume.resumeAfterSeek);
+        assertFalse(controller.isBufferingPaused());
     }
 
     @Test

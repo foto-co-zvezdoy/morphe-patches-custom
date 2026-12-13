@@ -24,4 +24,20 @@ public class YandexVotManagerTest {
         assertTrue(YandexVotManager.isTooLongDuration(YandexVotManager.MAX_VIDEO_DURATION_MS + 1L));
         assertFalse(YandexVotManager.isTooLongDuration(60L * 60L * 1000L));
     }
+
+    @Test
+    public void freezeWatchdogPausesOnlyWhilePlayingAndDubSounding() {
+        // Frozen >2000ms while PLAYING with the dub sounding: pause.
+        assertTrue(YandexVotManager.shouldPauseForFreezeWatchdog(
+                true, true, 10_000L, 7_000L));
+        // Exactly at the threshold: not yet.
+        assertFalse(YandexVotManager.shouldPauseForFreezeWatchdog(
+                true, true, 9_000L, 7_000L));
+        // User pause (VideoState != PLAYING) must never trigger it.
+        assertFalse(YandexVotManager.shouldPauseForFreezeWatchdog(
+                true, false, 20_000L, 0L));
+        // Dub not sounding: nothing (more) to pause.
+        assertFalse(YandexVotManager.shouldPauseForFreezeWatchdog(
+                false, true, 20_000L, 0L));
+    }
 }

@@ -27,7 +27,6 @@ import app.morphe.util.traverseClassHierarchy
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
-import java.util.logging.Logger
 
 private const val ADDON_MANAGER_TYPE =
     "Lapp/morphe/extension/youtube/addon/AddOnManager;"
@@ -56,6 +55,7 @@ private val SMART_UTILS_STRINGS_EN = mapOf(
     "morphe_smart_utils_cat_stats" to "Statistics and limit",
     "morphe_smart_utils_stats_title" to "Today's statistics",
     "morphe_smart_utils_stats_summary" to "Today: %1\$s | Yesterday: %2\$s",
+    "morphe_smart_utils_stats_disabled" to "Off",
     "morphe_smart_utils_stats_dialog_title" to "Watch statistics for 7 days",
     "morphe_smart_utils_day_today" to "Today (%1\$s): %2\$s",
     "morphe_smart_utils_day_yesterday" to "Yesterday (%1\$s): %2\$s",
@@ -80,6 +80,7 @@ private val SMART_UTILS_STRINGS_RU = mapOf(
     "morphe_smart_utils_cat_stats" to "Статистика и лимит",
     "morphe_smart_utils_stats_title" to "Статистика за сегодня",
     "morphe_smart_utils_stats_summary" to "Сегодня: %1\$s | Вчера: %2\$s",
+    "morphe_smart_utils_stats_disabled" to "Выключено",
     "morphe_smart_utils_stats_dialog_title" to "Статистика просмотра за 7 дней",
     "morphe_smart_utils_day_today" to "Сегодня (%1\$s): %2\$s",
     "morphe_smart_utils_day_yesterday" to "Вчера (%1\$s): %2\$s",
@@ -448,28 +449,36 @@ private fun hookShareSheet(fingerprint: Fingerprint, shareMethodName: String) {
 
     // Replace createChooser calls first: replaceInstruction is 1-to-1 and keeps indexes valid
     // for the insertions below. The extension clones the foreign target intent.
-    var createChooserHits = 0
-    matches.filter { match ->
-        val called = match.getMethodCalled()
-        called.definingClass == "Landroid/content/Intent;" && called.name == "createChooser"
-    }.forEach { match ->
-        val registers = match.instruction.registersUsed
-        val target = when (registers.size) {
+    // The fingerprints do not filter on createChooser (it is not present in every share
+    // method), so instructionMatches never contains it. Scan the instructions of the already
+    // matched method for Intent.createChooser calls (the 2-arg and 3-arg signatures) instead.
+    // Absence is not an error and needs no warning: the putExtra sanitization below still
+    // covers the shared link, and if putExtra is missing too the PatchException below fires.
+    val createChooserCalls = mutableListOf<Triple<Int, List<Int>, Int>>()
+    method.implementation?.instructions?.forEachIndexed { index, instruction ->
+        val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
+            ?: return@forEachIndexed
+        if (reference.definingClass == "Landroid/content/Intent;" &&
+            reference.name == "createChooser" &&
+            reference.parameterTypes.size in 2..3
+        ) {
+            createChooserCalls += Triple(index, instruction.registersUsed, reference.parameterTypes.size)
+        }
+    }
+    createChooserCalls.forEach { (index, registers, parameterCount) ->
+        val target = when (parameterCount) {
             2 -> "$LINK_SANITIZER_CLASS->createChooser(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;"
             3 -> "$LINK_SANITIZER_CLASS->createChooser(Landroid/content/Intent;Ljava/lang/CharSequence;Landroid/content/IntentSender;)Landroid/content/Intent;"
             else -> throw PatchException(
                 "Smart Utils: unexpected register count for Intent.createChooser call: ${registers.size}"
             )
         }
-        method.replaceInstruction(match.index, invokeStaticSmali(target, registers))
-        createChooserHits++
-    }
-    if (createChooserHits == 0) {
-        // Not an error: this share method builds its intent without createChooser;
-        // the putExtra sanitization below still covers the shared link.
-        Logger.getLogger("SmartUtilsPatch").warning(
-            "Smart Utils: no Intent.createChooser call in $shareMethodName method"
-        )
+        if (registers.size != parameterCount) {
+            throw PatchException(
+                "Smart Utils: unexpected register count for Intent.createChooser call: ${registers.size}"
+            )
+        }
+        method.replaceInstruction(index, invokeStaticSmali(target, registers))
     }
 
     val putExtraMatches = matches.filter { match ->

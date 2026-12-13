@@ -135,6 +135,7 @@ final class YandexDuckController {
         lastNowMs += deltaMs;
     }
 
+    // Wall-clock ballistics are intentional even when the dub rate != 1: attack/release are perceived in real time.
     /**
      * Advances the ballistics to {@code nowMs} for the given dub level.
      *

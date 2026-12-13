@@ -22,6 +22,12 @@ android {
     }
 }
 
+// AGP creates unit-test tasks only for the test build type (debug), so there is no
+// testReleaseUnitTest task. This alias runs the same unit tests under the release name.
+tasks.register("testReleaseUnitTest") {
+    dependsOn("testDebugUnitTest")
+}
+
 val youtubeCompileReleaseJavaWithJavac =
     project(":extensions:youtube").tasks.named<JavaCompile>("compileReleaseJavaWithJavac")
 

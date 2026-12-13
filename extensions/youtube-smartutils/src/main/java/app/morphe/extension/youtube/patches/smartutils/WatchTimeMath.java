@@ -24,6 +24,8 @@ final class WatchTimeMath {
      */
     private static final long SEEK_SLACK_MS = 2_000L;
 
+    private static final long DAY_MS = 86_400_000L;
+
     private WatchTimeMath() {}
 
     static float clampSpeed(float speed) {
@@ -77,5 +79,25 @@ final class WatchTimeMath {
      */
     static boolean isNewDay(String currentDayKey, LocalDate today) {
         return currentDayKey == null || !dayKey(today).equals(currentDayKey);
+    }
+
+    /**
+     * Splits a watch-time delta at the local midnight boundary.
+     *
+     * @param deltaMs    duration to split, clamped to zero when negative.
+     * @param msIntoDayMs milliseconds already elapsed in the local day at the start of the
+     *                    interval; normalized into {@code [0, DAY_MS)}.
+     * @return {@code [beforeMidnightMs, afterMidnightMs]}; the first element is credited to
+     * the day the interval started in, the second to the following day.
+     */
+    static long[] splitDeltaAtMidnight(long deltaMs, long msIntoDayMs) {
+        long delta = Math.max(0L, deltaMs);
+        long intoDay = msIntoDayMs % DAY_MS;
+        if (intoDay < 0L) intoDay += DAY_MS;
+        long remainingTodayMs = DAY_MS - intoDay;
+        if (delta <= remainingTodayMs) {
+            return new long[]{delta, 0L};
+        }
+        return new long[]{remainingTodayMs, delta - remainingTodayMs};
     }
 }

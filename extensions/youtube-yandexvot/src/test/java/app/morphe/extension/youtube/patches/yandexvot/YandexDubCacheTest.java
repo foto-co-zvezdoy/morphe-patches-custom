@@ -117,4 +117,37 @@ public class YandexDubCacheTest {
             assertTrue(files[i].exists());
         }
     }
+
+    @Test
+    public void mp3SignatureCheckAcceptsId3AndFrameSyncOnly() {
+        // Regression (cache poisoning): error pages must never pass as MP3.
+        assertTrue(YandexDubCache.hasMp3Signature(
+                new byte[]{'I', 'D', '3', 4, 0}, 5));
+        assertTrue(YandexDubCache.hasMp3Signature(
+                new byte[]{(byte) 0xFF, (byte) 0xFB, (byte) 0x90}, 3));
+        assertTrue(YandexDubCache.hasMp3Signature(
+                new byte[]{(byte) 0xFF, (byte) 0xF3}, 2));
+        assertFalse(YandexDubCache.hasMp3Signature(
+                "<html>404</html>".getBytes(), 5));
+        assertFalse(YandexDubCache.hasMp3Signature(
+                new byte[]{'I', 'D'}, 2));
+        assertFalse(YandexDubCache.hasMp3Signature(
+                new byte[]{(byte) 0xFF, 0x10}, 2));
+        assertFalse(YandexDubCache.hasMp3Signature(new byte[0], 0));
+        assertFalse(YandexDubCache.hasMp3Signature(null, 3));
+    }
+
+    @Test
+    public void byteCapEvictsOldestUntilFit() {
+        long mb = 1024L * 1024L;
+        long[] sizes = {600L * mb, 600L * mb, 100L * mb};
+        assertEquals(1, YandexDubCache.countEvictionsForByteCap(
+                sizes, YandexDubCache.MAX_TOTAL_BYTES));
+        assertEquals(0, YandexDubCache.countEvictionsForByteCap(
+                new long[]{100L * mb, 100L * mb}, YandexDubCache.MAX_TOTAL_BYTES));
+        assertEquals(1, YandexDubCache.countEvictionsForByteCap(
+                new long[]{2L * YandexDubCache.MAX_TOTAL_BYTES, 1L, 1L},
+                YandexDubCache.MAX_TOTAL_BYTES));
+        assertEquals(0, YandexDubCache.countEvictionsForByteCap(null, 10L));
+    }
 }

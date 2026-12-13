@@ -217,6 +217,49 @@ public class LinkSanitizerTest {
     }
 
     @Test
+    public void brokenPercentEncodingInParameterNameIsKeptWithoutCrashing() {
+        // "%zz" is not valid percent-encoding: the name is kept as-is and the parameter stays,
+        // while the real tracker parameter is still removed.
+        assertEquals(
+                "https://www.youtube.com/watch?v=abc123&%zz=1",
+                LinkSanitizer.sanitizeUrl("https://www.youtube.com/watch?v=abc123&%zz=1&si=xyz"));
+        assertEquals(
+                "https://www.youtube.com/watch?v=abc123&%zz",
+                LinkSanitizer.sanitizeUrl("https://www.youtube.com/watch?v=abc123&%zz&si=xyz"));
+    }
+
+    @Test
+    public void uppercaseHtmlAmpersandEntityIsUnderstoodAndReEscaped() {
+        assertEquals(
+                "https://www.youtube.com/watch?v=abc123&amp;t=42",
+                LinkSanitizer.sanitizeUrl("https://www.youtube.com/watch?v=abc123&AMP;si=xyz&AMP;t=42"));
+        assertEquals(
+                "https://www.youtube.com/watch?v=abc123&amp;t=42",
+                LinkSanitizer.sanitizeUrl("https://www.youtube.com/watch?v=abc123&Amp;si=xyz&aMP;t=42"));
+        assertEquals(
+                "<a href=\"https://www.youtube.com/watch?v=abc123&amp;t=42\">video</a>",
+                LinkSanitizer.sanitizeText(
+                        "<a href=\"https://www.youtube.com/watch?v=abc123&AMP;si=xyz&AMP;t=42\">video</a>"));
+    }
+
+    @Test
+    public void fragmentAmpersandIsNotReEncodedWhenTrackerRemovedFromHtmlQuery() {
+        // Only the query segment is re-encoded to &amp;; a plain & in the fragment stays plain.
+        assertEquals(
+                "https://www.youtube.com/watch?v=abc123&amp;t=42#chapter&section",
+                LinkSanitizer.sanitizeUrl(
+                        "https://www.youtube.com/watch?v=abc123&amp;si=xyz&amp;t=42#chapter&section"));
+        assertEquals(
+                "https://www.youtube.com/watch?v=abc123#chapter&section",
+                LinkSanitizer.sanitizeUrl(
+                        "https://www.youtube.com/watch?v=abc123&amp;si=xyz#chapter&section"));
+        assertEquals(
+                "<a href=\"https://www.youtube.com/watch?v=abc123&amp;t=42#chapter&section\">video</a>",
+                LinkSanitizer.sanitizeText(
+                        "<a href=\"https://www.youtube.com/watch?v=abc123&amp;si=xyz&amp;t=42#chapter&section\">video</a>"));
+    }
+
+    @Test
     public void nullAndEmptyArePreserved() {
         assertNull(LinkSanitizer.sanitizeUrl(null));
         assertEquals("", LinkSanitizer.sanitizeUrl(""));

@@ -11,6 +11,7 @@ import static app.morphe.extension.shared.StringRef.str;
 
 import android.content.Context;
 import android.media.AudioManager;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.KeyEvent;
@@ -48,6 +49,17 @@ public final class YandexVotManager {
 
     private static final long INITIAL_SYNC_DELAY_MS = 1_000L;
     private static final long INITIAL_SYNC_THRESHOLD_MS = 450L;
+    /**
+     * Freeze watchdog: while ACTIVE, poll the live video position on the main
+     * thread. Video-time ticks normally reach the sync controller, but YouTube
+     * buffering can stall that listener too; the watchdog then pauses the dub
+     * through the controller's own buffering-pause state after this long with
+     * no movement (and resumes through the controller when movement returns).
+     */
+    private static final long FREEZE_WATCHDOG_POLL_MS = 250L;
+    static final long FREEZE_WATCHDOG_TIMEOUT_MS = 2_000L;
+    /** PLAYING-resume drift beyond this seeks once instead of speed-correcting. */
+    private static final long RESUME_DRIFT_SEEK_THRESHOLD_MS = 2_500L;
     // Hard-seek / drift / freeze thresholds live in YandexSyncController:
     // drift up to its HARD_SEEK_THRESHOLD_MS is corrected by playback speed
     // only (no audible seekTo gaps), beyond it one rate-limited seek is made.
@@ -68,19 +80,28 @@ public final class YandexVotManager {
     private static volatile String currentVideoId;
     private static volatile boolean pausedByYandex;
     private static volatile boolean pendingAutoPause;
-    /** Dub was paused by the sync controller because YouTube is buffering. */
-    private static volatile boolean autoPausedByBuffering;
     private static long lastVideoTimeMs = -1L;
     private static int playbackGeneration;
     private static boolean initialSyncCheckPending;
 
+    // Freeze-watchdog tracking (main thread only, while ACTIVE). Deliberately
+    // no buffering-paused mirror lives here: YandexSyncController owns that
+    // flag as the single source of truth (see applySyncDecision).
+    private static final Handler freezeWatchdogHandler = new Handler(Looper.getMainLooper());
+    private static long freezeLastVideoPosMs = -1L;
+    private static long freezeLastChangeUptimeMs = 0L;
+    private static final Runnable freezeWatchdogRunnable = YandexVotManager::freezeWatchdogTick;
+
     private static final class CachedMp3Url {
         final String url;
         final long expiresAtMs;
+        /** Voice that actually produced the URL (false after a lively fallback). */
+        final boolean lively;
 
-        CachedMp3Url(String url, long expiresAtMs) {
+        CachedMp3Url(String url, long expiresAtMs, boolean lively) {
             this.url = url;
             this.expiresAtMs = expiresAtMs;
+            this.lively = lively;
         }
 
         boolean isExpired(long nowMs) {
@@ -170,7 +191,7 @@ public final class YandexVotManager {
             float pitch = VideoInformation.getPlaybackAudioPitch();
 
             long playerPos = audioPlayer.getCurrentPositionMs();
-            if (playerPos < 0L && !autoPausedByBuffering) {
+            if (playerPos < 0L && !syncController.isBufferingPaused()) {
                 // Dub position unknown (not prepared yet): skip sync this tick.
                 audioPlayer.setPlaybackParameters(baseSpeed, pitch);
                 return;
@@ -178,9 +199,10 @@ public final class YandexVotManager {
 
             boolean videoPlaying = VideoState.getCurrent() == VideoState.PLAYING;
             boolean dubPlaying = audioPlayer.isPlaying();
-            // While auto-paused for buffering the dub reports not-playing, but
-            // ticks must still reach the controller so it can emit the resume
-            // when the video position moves again.
+            // While paused for buffering the dub reports not-playing, but
+            // ticks must still reach the controller (its isBufferingPaused is
+            // the single source of truth) so it can emit the resume when the
+            // video position moves again.
             YandexSyncController.Decision decision = syncController.onTick(
                     videoTimeMs, playerPos, baseSpeed, videoPlaying, dubPlaying,
                     SystemClock.uptimeMillis());
@@ -193,9 +215,16 @@ public final class YandexVotManager {
     /**
      * Applies one sync-controller decision. Speed correction goes through the
      * player's de-duplicating {@code setPlaybackParameters}; a hard seek is
-     * the rare controller-approved case, and the buffering pause/resume pair
-     * mirrors the controller's own buffering-paused state in
-     * {@link #autoPausedByBuffering} (only our own pause is auto-resumed).
+     * the rare controller-approved case.
+     * <p>
+     * Single source of truth (audit item 12): the controller alone owns the
+     * buffering-paused flag. The manager keeps no mirror of it, so the old
+     * deadlock - controller clears its flag on a not-playing tick while the
+     * manager waits forever for a RESUME decision - cannot occur: PAUSE and
+     * RESUME decisions are applied unconditionally, and the controller only
+     * emits RESUME after its own PAUSE (or the freeze watchdog's delegated
+     * {@code enterBufferingPause}, which sets that same flag). User pauses go
+     * through VideoState handling + controller rebase, never through here.
      */
     private static void applySyncDecision(YandexSyncController.Decision decision, float pitch) {
         switch (decision.type) {
@@ -203,24 +232,32 @@ public final class YandexVotManager {
             case CORRECT:
                 audioPlayer.setPlaybackParameters(decision.speed, pitch);
                 break;
-            case HARD_SEEK:
+            case HARD_SEEK: {
                 audioPlayer.setPlaybackParameters(decision.speed, pitch);
-                audioPlayer.seekTo(decision.targetPositionMs,
+                boolean sought = audioPlayer.seekTo(decision.targetPositionMs,
                         "sync HARD_SEEK drift=" + decision.driftMs + "ms");
+                if (!sought) {
+                    // Item 20 choice: the player reports seek success/failure.
+                    // A refused/failed seek (e.g. target beyond the dub
+                    // duration, warning already logged by the player) must not
+                    // burn the controller cooldown, and a resume-seek that
+                    // failed must not restart the paused dub.
+                    syncController.clearHardSeekCooldown();
+                    YandexVotLogger.log("Sync HARD_SEEK not applied, cooldown cleared");
+                } else if (decision.resumeAfterSeek) {
+                    audioPlayer.start("sync RESUME_AFTER_BUFFERING+HARD_SEEK");
+                }
                 break;
+            }
             case PAUSE_FOR_BUFFERING:
                 YandexVotLogger.log("Sync: YouTube buffering freeze detected, pausing dub");
                 audioPlayer.setPlaybackParameters(decision.speed, pitch);
-                autoPausedByBuffering = true;
                 audioPlayer.pause("sync PAUSE_FOR_BUFFERING");
                 break;
             case RESUME_AFTER_BUFFERING:
                 YandexVotLogger.log("Sync: video moving again, resuming dub");
                 audioPlayer.setPlaybackParameters(decision.speed, pitch);
-                if (autoPausedByBuffering) {
-                    autoPausedByBuffering = false;
-                    audioPlayer.start("sync RESUME_AFTER_BUFFERING");
-                }
+                audioPlayer.start("sync RESUME_AFTER_BUFFERING");
                 break;
             default:
                 break;
@@ -238,6 +275,11 @@ public final class YandexVotManager {
             return;
         }
         if (state == State.LOADING) {
+            if (videoState == VideoState.PAUSED) {
+                // The user paused while we were still loading: a pending
+                // auto-pause must not fire later over that pause.
+                pendingAutoPause = false;
+            }
             if (pendingAutoPause && videoState == VideoState.PLAYING) {
                 Utils.runOnMainThread(() -> {
                     try {
@@ -257,30 +299,39 @@ public final class YandexVotManager {
           try {
             if (state != State.ACTIVE) return;
             switch (videoState) {
-                case PLAYING:
+                case PLAYING: {
+                    long liveTimeMs = Math.max(0L, VideoInformation.getVideoTime());
+                    long playerPosMs = audioPlayer.getCurrentPositionMs();
                     audioPlayer.setPlaybackParameters(
                             VideoInformation.getPlaybackSpeed(),
                             VideoInformation.getPlaybackAudioPitch()
                     );
-                    // No seek here anymore: an unconditional seekTo on every
-                    // resume caused an audible gap mid-word. Re-baseline the
-                    // sync controller at the live position instead; drift
-                    // accumulated while paused is corrected by speed on the
-                    // following ticks (hard seek only beyond its threshold).
-                    syncController.rebase(
-                            Math.max(0L, VideoInformation.getVideoTime()),
-                            SystemClock.uptimeMillis());
-                    autoPausedByBuffering = false;
+                    // No unconditional seek here: a seekTo on every resume
+                    // caused an audible gap mid-word. Seek once only when the
+                    // accumulated drift is large; otherwise just re-baseline the
+                    // sync controller (its rebase also clears its
+                    // buffering-paused flag) and let speed correction handle
+                    // the rest on the following ticks.
+                    if (playerPosMs >= 0L
+                            && Math.abs(liveTimeMs - playerPosMs) > RESUME_DRIFT_SEEK_THRESHOLD_MS) {
+                        boolean sought = audioPlayer.seekTo(liveTimeMs,
+                                "VideoState.PLAYING resume drift="
+                                        + (liveTimeMs - playerPosMs) + "ms");
+                        if (!sought) {
+                            YandexVotLogger.log("PLAYING resume seek refused/failed at "
+                                    + liveTimeMs + "ms");
+                        }
+                    }
+                    syncController.rebase(liveTimeMs, SystemClock.uptimeMillis());
                     audioPlayer.start("VideoState.PLAYING");
                     break;
+                }
                 case PAUSED:
-                    autoPausedByBuffering = false;
                     audioPlayer.pause("VideoState.PAUSED");
                     break;
                 case RECOVERABLE_ERROR:
                     // Transient player error: pause the dub (clearing the duck) but
                     // keep the session so a following PLAYING resumes it.
-                    autoPausedByBuffering = false;
                     audioPlayer.pause("VideoState.RECOVERABLE_ERROR");
                     break;
                 case ENDED:
@@ -394,6 +445,10 @@ public final class YandexVotManager {
 
     private static String cacheKeyFor(String videoId) {
         boolean lively = !YandexVotSettings.getSanitizedOAuthToken().isEmpty();
+        return cacheKeyFor(videoId, lively);
+    }
+
+    private static String cacheKeyFor(String videoId, boolean lively) {
         return videoId + "|" + (lively ? "lively" : "std");
     }
 
@@ -406,6 +461,78 @@ public final class YandexVotManager {
             return null;
         }
         return cached.url;
+    }
+
+    /**
+     * (Re)starts the freeze watchdog for a fresh ACTIVE session and baselines
+     * position tracking at the live position.
+     */
+    private static void startFreezeWatchdog() {
+        freezeLastVideoPosMs = Math.max(0L, VideoInformation.getVideoTime());
+        freezeLastChangeUptimeMs = SystemClock.uptimeMillis();
+        freezeWatchdogHandler.removeCallbacks(freezeWatchdogRunnable);
+        freezeWatchdogHandler.postDelayed(freezeWatchdogRunnable, FREEZE_WATCHDOG_POLL_MS);
+    }
+
+    private static void stopFreezeWatchdog() {
+        freezeWatchdogHandler.removeCallbacks(freezeWatchdogRunnable);
+    }
+
+    /**
+     * Pure freeze-watchdog predicate: pose as PAUSE_FOR_BUFFERING only while
+     * YouTube reports PLAYING, the dub is actually sounding, and the video
+     * position has not moved for over {@link #FREEZE_WATCHDOG_TIMEOUT_MS}. A
+     * user pause (not PLAYING) never triggers it.
+     */
+    static boolean shouldPauseForFreezeWatchdog(boolean dubPlaying, boolean videoPlaying,
+                                                 long nowMs, long lastChangeUptimeMs) {
+        return dubPlaying && videoPlaying
+                && nowMs - lastChangeUptimeMs > FREEZE_WATCHDOG_TIMEOUT_MS;
+    }
+
+    private static void freezeWatchdogTick() {
+        if (state != State.ACTIVE) return;
+        try {
+            long nowMs = SystemClock.uptimeMillis();
+            long liveTimeMs = VideoInformation.getVideoTime();
+            boolean videoPlaying = VideoState.getCurrent() == VideoState.PLAYING;
+            if (!videoPlaying || liveTimeMs <= 0L) {
+                // User-paused (or no position yet): re-baseline so paused wall
+                // time can never look like a freeze on the next PLAYING.
+                freezeLastVideoPosMs = liveTimeMs;
+                freezeLastChangeUptimeMs = nowMs;
+            } else if (liveTimeMs != freezeLastVideoPosMs) {
+                boolean wasBufferingPaused = syncController.isBufferingPaused();
+                freezeLastVideoPosMs = liveTimeMs;
+                freezeLastChangeUptimeMs = nowMs;
+                if (wasBufferingPaused) {
+                    // Movement resumed but ticks may still be stalled: drive the
+                    // resume through the controller (single source of truth for
+                    // the buffering-paused flag), exactly like a normal tick.
+                    long playerPosMs = audioPlayer.getCurrentPositionMs();
+                    if (playerPosMs >= 0L) {
+                        YandexSyncController.Decision decision = syncController.onTick(
+                                liveTimeMs, playerPosMs, VideoInformation.getPlaybackSpeed(),
+                                true, audioPlayer.isPlaying(), nowMs);
+                        applySyncDecision(decision, VideoInformation.getPlaybackAudioPitch());
+                    }
+                }
+            } else if (shouldPauseForFreezeWatchdog(audioPlayer.isPlaying(), videoPlaying,
+                    nowMs, freezeLastChangeUptimeMs)) {
+                if (syncController.enterBufferingPause(liveTimeMs, nowMs)) {
+                    YandexVotLogger.log("Freeze watchdog: video position frozen while "
+                            + "PLAYING, pausing dub");
+                    audioPlayer.setPlaybackParameters(VideoInformation.getPlaybackSpeed(),
+                            VideoInformation.getPlaybackAudioPitch());
+                    audioPlayer.pause("freeze watchdog PAUSE_FOR_BUFFERING");
+                }
+            }
+        } catch (Throwable ex) {
+            Logger.printException(() -> "freezeWatchdogTick failure", ex);
+        }
+        if (state == State.ACTIVE) {
+            freezeWatchdogHandler.postDelayed(freezeWatchdogRunnable, FREEZE_WATCHDOG_POLL_MS);
+        }
     }
 
     private static void startTranslationForVideo(String videoId) {
@@ -428,11 +555,16 @@ public final class YandexVotManager {
         double durationSec = VideoInformation.getVideoLength() / 1000.0;
         client.requestTranslation(context, videoId, durationSec, new YandexVotClient.TranslationCallback() {
             @Override
-            public void onSuccess(String mp3Url) {
+            public void onSuccess(String mp3Url, boolean actuallyLively) {
                 // Only finished translations reach this callback (never partial
                 // content), and they are cached with a TTL; see YandexVotClient.
-                mp3UrlCache.put(cacheKey,
-                        new CachedMp3Url(mp3Url, System.currentTimeMillis() + MP3_URL_CACHE_TTL_MS));
+                // Cache (URL and, via startPlayback, the dub file) under the
+                // voice that actually produced the URL: a lively request that
+                // fell back to standard must be reusable by standard sessions.
+                String actualCacheKey = cacheKeyFor(videoId, actuallyLively);
+                mp3UrlCache.put(actualCacheKey,
+                        new CachedMp3Url(mp3Url, System.currentTimeMillis() + MP3_URL_CACHE_TTL_MS,
+                                actuallyLively));
                 Utils.runOnMainThread(() -> {
                     if (!Objects.equals(currentVideoId, videoId) || state != State.LOADING) {
                         return;
@@ -441,7 +573,7 @@ public final class YandexVotManager {
                     if (wasPausedByUs) {
                         Utils.showToastShort(str("morphe_yandex_vot_ready"));
                     }
-                    startPlayback(videoId, mp3Url, wasPausedByUs, cacheKey);
+                    startPlayback(videoId, mp3Url, wasPausedByUs, actualCacheKey);
                     if (wasPausedByUs) {
                         resumeYouTubeIfPausedByUs();
                     }
@@ -472,6 +604,9 @@ public final class YandexVotManager {
                 mp3UrlCache.remove(cacheKey);
                 Utils.runOnMainThread(() -> {
                     if (!Objects.equals(currentVideoId, videoId)) return;
+                    // Abort after pauseYouTubeForTranslation: hand YouTube back
+                    // before the reset clears our pause claim.
+                    resumeYouTubeIfPausedByUs();
                     stopAndReset(false);
                     String userMessage = message != null && !message.isEmpty()
                             ? message
@@ -486,12 +621,14 @@ public final class YandexVotManager {
         Utils.verifyOnMainThread();
         Context context = Utils.getContext();
         if (context == null) {
+            resumeYouTubeIfPausedByUs();
             stopAndReset(false);
             return;
         }
 
         if (!YandexDubAudioPlayer.isAllowedMp3Url(mp3Url)) {
             mp3UrlCache.remove(cacheKey);
+            resumeYouTubeIfPausedByUs();
             stopAndReset(false);
             Utils.showToastShort(str("morphe_yandex_vot_error_invalid_url"));
             return;
@@ -500,13 +637,15 @@ public final class YandexVotManager {
         String unsupported = unsupportedReasonMessage();
         if (unsupported != null) {
             YandexVotLogger.log("Playback aborted: video became unsupported while loading");
+            resumeYouTubeIfPausedByUs();
             stopAndReset(false);
+            Utils.showToastShort(unsupported);
             return;
         }
 
         setState(State.ACTIVE);
         syncController.reset();
-        autoPausedByBuffering = false;
+        startFreezeWatchdog();
         final int sessionGen = ++playbackGeneration;
         initialSyncCheckPending = true;
         boolean isPlaying = forcePlay || VideoState.getCurrent() == VideoState.PLAYING;
@@ -574,7 +713,7 @@ public final class YandexVotManager {
             Logger.printException(() -> "YandexVotManager audioPlayer release failure", ex);
         }
         syncController.reset();
-        autoPausedByBuffering = false;
+        stopFreezeWatchdog();
         lastVideoTimeMs = -1L;
         playbackGeneration++;
         initialSyncCheckPending = false;

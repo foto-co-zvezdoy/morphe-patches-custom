@@ -22,6 +22,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -66,6 +67,8 @@ public final class DailyWatchTracker {
     private static boolean loaded;
     private static boolean lifecycleRegistered;
     private static boolean playing;
+    /** Whether a tick runnable is currently queued; guarded by {@link #LOCK}. */
+    private static boolean tickScheduled;
 
     private static String currentDateKey = "";
     private static long todaySeconds;
@@ -110,23 +113,33 @@ public final class DailyWatchTracker {
     private static final Runnable TICK_RUNNABLE = new Runnable() {
         @Override
         public void run() {
-            boolean shouldContinue = false;
             try {
                 synchronized (LOCK) {
-                    shouldContinue = playing && SmartUtilsSettings.isEnabled();
-                    if (shouldContinue) {
-                        tickLocked();
+                    tickScheduled = false;
+                    if (!SmartUtilsSettings.isEnabled()) {
+                        // Master switch turned off while the loop was queued: stop the loop
+                        // and clear playing, so the next PLAYING transition is not swallowed
+                        // by the early return in onVideoStateChanged.
+                        playing = false;
+                        return;
                     }
+                    if (!playing) return;
+                    tickLocked();
+                    tickScheduled = true;
+                    MAIN_HANDLER.postDelayed(this, TICK_INTERVAL_MS);
                 }
             } catch (Throwable ex) {
-                // A failing tick must never kill the loop: log and keep the guaranteed repost below.
+                // A failing tick must never kill the loop: log and keep the loop going.
                 Logger.printException(() -> "DailyWatchTracker tick failure", ex);
                 synchronized (LOCK) {
-                    shouldContinue = playing;
+                    tickScheduled = false;
+                    if (!SmartUtilsSettings.isEnabled()) {
+                        playing = false;
+                    } else if (playing) {
+                        tickScheduled = true;
+                        MAIN_HANDLER.postDelayed(this, TICK_INTERVAL_MS);
+                    }
                 }
-            }
-            if (shouldContinue) {
-                MAIN_HANDLER.postDelayed(this, TICK_INTERVAL_MS);
             }
         }
     };
@@ -194,11 +207,14 @@ public final class DailyWatchTracker {
         boolean nowPlaying = state == VideoState.PLAYING;
         synchronized (LOCK) {
             ensureLoadedLocked();
-            rollDateIfNeededLocked();
+            // No eager roll here: the pause branch below credits its wall delta through
+            // accumulateWallDeltaLocked, which splits the delta at midnight before rolling.
 
             if (!SmartUtilsSettings.isEnabled()) {
                 if (playing) {
+                    rollDateIfNeededLocked();
                     playing = false;
+                    tickScheduled = false;
                     MAIN_HANDLER.removeCallbacks(TICK_RUNNABLE);
                     persistCurrentDayLocked(true);
                 }
@@ -208,25 +224,31 @@ public final class DailyWatchTracker {
             if (nowPlaying == playing) return;
 
             if (nowPlaying) {
+                rollDateIfNeededLocked();
                 playing = true;
                 long now = SystemClock.elapsedRealtime();
-                lastTickRealtimeMs = now;
                 lastVideoPositionMs = -1L;
                 lastVideoTimeRealtimeMs = now;
                 lastVideoTimeCallbackRealtimeMs = 0L;
                 if (lastPersistRealtimeMs == 0L) {
                     lastPersistRealtimeMs = now;
                 }
+                // (Re)start the tick with a fresh baseline: any stale lastTick from before
+                // a pause/disable must not credit a phantom delta after this PLAYING.
+                tickScheduled = false;
                 MAIN_HANDLER.removeCallbacks(TICK_RUNNABLE);
-                MAIN_HANDLER.postDelayed(TICK_RUNNABLE, TICK_INTERVAL_MS);
+                ensureTickLocked(now);
             } else {
                 if (!isPositionCallbackFreshLocked()) {
                     accumulateWallDeltaLocked(SystemClock.elapsedRealtime());
+                } else {
+                    rollDateIfNeededLocked();
                 }
                 playing = false;
                 lastTickRealtimeMs = 0L;
                 lastVideoPositionMs = -1L;
                 lastVideoTimeCallbackRealtimeMs = 0L;
+                tickScheduled = false;
                 MAIN_HANDLER.removeCallbacks(TICK_RUNNABLE);
                 persistCurrentDayLocked(true);
             }
@@ -242,13 +264,40 @@ public final class DailyWatchTracker {
             synchronized (LOCK) {
                 ensureLoadedLocked();
                 rollDateIfNeededLocked();
-                if (!playing || !SmartUtilsSettings.isEnabled()) {
+                long now = SystemClock.elapsedRealtime();
+
+                if (!SmartUtilsSettings.isEnabled()) {
                     lastVideoPositionMs = videoTimeMs;
-                    lastVideoTimeRealtimeMs = SystemClock.elapsedRealtime();
+                    lastVideoTimeRealtimeMs = now;
                     return;
                 }
 
-                long now = SystemClock.elapsedRealtime();
+                if (!playing) {
+                    // The tick clears playing when it discovers the master switch is off.
+                    // If video is in fact playing now (re-enabled without a PLAYING
+                    // transition), revive tracking from this callback and restart the
+                    // tick loop with a fresh baseline instead of crediting the disabled
+                    // gap (or a phantom wall delta from a stale lastTick).
+                    boolean actuallyPlaying = false;
+                    try {
+                        actuallyPlaying = VideoState.getCurrent() == VideoState.PLAYING;
+                    } catch (Throwable ex) {
+                        Logger.printException(() -> "Failed to read video state on re-enable", ex);
+                    }
+                    lastVideoPositionMs = videoTimeMs;
+                    lastVideoTimeRealtimeMs = now;
+                    if (!actuallyPlaying) return;
+                    playing = true;
+                    lastVideoTimeCallbackRealtimeMs = now;
+                    if (lastPersistRealtimeMs == 0L) {
+                        lastPersistRealtimeMs = now;
+                    }
+                    tickScheduled = false;
+                    MAIN_HANDLER.removeCallbacks(TICK_RUNNABLE);
+                    ensureTickLocked(now);
+                    return;
+                }
+
                 if (lastVideoPositionMs >= 0L && videoTimeMs >= 0L && lastVideoTimeRealtimeMs > 0L) {
                     long wallDeltaMs = now - lastVideoTimeRealtimeMs;
                     float speed = 1.0f;
@@ -267,21 +316,48 @@ public final class DailyWatchTracker {
                 lastVideoTimeCallbackRealtimeMs = now;
                 lastTickRealtimeMs = now;
                 maybePersistLocked(now);
+                // Restart the tick loop if it died (e.g. it stopped while disabled);
+                // ensureTickLocked resets lastTick to now, so no phantom delta is credited.
+                if (!tickScheduled) {
+                    ensureTickLocked(now);
+                }
             }
         } catch (Throwable ex) {
             Logger.printException(() -> "DailyWatchTracker video-time handling failure", ex);
         }
     }
 
+    /**
+     * Queues the tick runnable if it is not queued already. On every (re)start the wall-clock
+     * baseline is reset to {@code now}, so a stale {@code lastTickRealtimeMs} left over from a
+     * disabled/paused stretch cannot credit a phantom delta (capped at 2.5s) afterwards.
+     */
+    private static void ensureTickLocked(long now) {
+        if (tickScheduled) return;
+        tickScheduled = true;
+        lastTickRealtimeMs = now;
+        MAIN_HANDLER.removeCallbacks(TICK_RUNNABLE);
+        MAIN_HANDLER.postDelayed(TICK_RUNNABLE, TICK_INTERVAL_MS);
+    }
+
     private static void tickLocked() {
-        rollDateIfNeededLocked();
         long now = SystemClock.elapsedRealtime();
         if (isPositionCallbackFreshLocked()) {
+            rollDateIfNeededLocked();
             // Position listener is driving credit; keep the wall-clock baseline in sync
             // so the fallback below cannot double-count the same interval later.
             lastTickRealtimeMs = now;
             maybePersistLocked(now);
             return;
+        }
+        // First stale tick: fresh ticks above kept advancing lastTick without crediting, so
+        // the interval since the last position callback would be lost. Rewind the wall
+        // baseline to that callback; accumulateWallDeltaLocked then credits it (capped) and
+        // re-syncs both baselines to now, so nothing is credited twice. No eager roll here:
+        // accumulateWallDeltaLocked splits the delta at midnight before rolling.
+        if (lastVideoTimeCallbackRealtimeMs > 0L && lastVideoTimeRealtimeMs > 0L
+                && lastVideoTimeRealtimeMs < lastTickRealtimeMs) {
+            lastTickRealtimeMs = lastVideoTimeRealtimeMs;
         }
         accumulateWallDeltaLocked(now);
     }
@@ -292,11 +368,31 @@ public final class DailyWatchTracker {
     }
 
     private static void accumulateWallDeltaLocked(long now) {
-        rollDateIfNeededLocked();
+        long delta = 0L;
         if (lastTickRealtimeMs > 0L) {
-            long delta = now - lastTickRealtimeMs;
-            if (delta > 0L) {
-                addCreditLocked(Math.min(delta, MAX_TICK_DELTA_MS));
+            delta = Math.min(Math.max(0L, now - lastTickRealtimeMs), MAX_TICK_DELTA_MS);
+        }
+        if (delta <= 0L) {
+            rollDateIfNeededLocked();
+        } else {
+            // Split the delta at the local midnight boundary: the part before midnight is
+            // credited to the old day before rolling, the remainder to the new day.
+            LocalDateTime intervalEnd = LocalDateTime.now();
+            LocalDate todayAtEnd = intervalEnd.toLocalDate();
+            long msIntoDayAtStart = intervalEnd.minusNanos(delta * 1_000_000L)
+                    .toLocalTime().toNanoOfDay() / 1_000_000L;
+            long[] parts = WatchTimeMath.splitDeltaAtMidnight(delta, msIntoDayAtStart);
+            long beforeMidnightMs = parts[0];
+            long afterMidnightMs = parts[1];
+            boolean previousDayIsCurrent = currentDateKey.equals(
+                    WatchTimeMath.dayKey(todayAtEnd.minusDays(1)));
+            if (afterMidnightMs > 0L && previousDayIsCurrent) {
+                addCreditLocked(beforeMidnightMs);
+                rollDateIfNeededLocked();
+                addCreditLocked(afterMidnightMs);
+            } else {
+                rollDateIfNeededLocked();
+                addCreditLocked(delta);
             }
         }
         lastTickRealtimeMs = now;
@@ -346,10 +442,11 @@ public final class DailyWatchTracker {
         limitNotifiedHours = limitHours;
         SharedPreferences prefs = getPrefs();
         if (prefs != null) {
+            // Rare path: commit synchronously so the notified flag survives process death.
             prefs.edit()
                     .putString(KEY_LIMIT_NOTIFIED_DATE, limitNotifiedDate)
                     .putInt(KEY_LIMIT_NOTIFIED_HOURS, limitNotifiedHours)
-                    .apply();
+                    .commit();
         }
 
         final String durationStr = formatDuration(todaySeconds);
@@ -444,14 +541,17 @@ public final class DailyWatchTracker {
     }
 
     private static void ensureLoadedLocked() {
-        if (loaded) return;
+        if (loaded) {
+            // Lifecycle registration may have failed earlier for lack of a context; retry.
+            if (!lifecycleRegistered) registerLifecycleCallbacks();
+            return;
+        }
 
         currentDateKey = WatchTimeMath.dayKey(LocalDate.now());
         SharedPreferences prefs = getPrefs();
         // Context/prefs not ready yet: stay unloaded so a later call retries instead of
         // losing the stored history for the whole session.
         if (prefs == null) return;
-        loaded = true;
 
         try {
             Map<String, ?> all = prefs.getAll();
@@ -473,7 +573,8 @@ public final class DailyWatchTracker {
                     if (val instanceof Number num) {
                         historySeconds.put(dateStr, Math.max(0L, num.longValue()));
                     }
-                } catch (Exception ignored) {
+                } catch (Exception ex) {
+                    Logger.printDebug(() -> "Removing broken watch stats key " + key + ": " + ex.getMessage());
                     if (cleanupEditor == null) cleanupEditor = prefs.edit();
                     cleanupEditor.remove(key);
                 }
@@ -486,9 +587,15 @@ public final class DailyWatchTracker {
             todaySeconds = historySeconds.getOrDefault(currentDateKey, 0L);
             limitNotifiedDate = prefs.getString(KEY_LIMIT_NOTIFIED_DATE, "");
             limitNotifiedHours = prefs.getInt(KEY_LIMIT_NOTIFIED_HOURS, 0);
+            // Only a fully successful load marks the tracker loaded; a failed parse stays
+            // unloaded so a later call can retry instead of keeping half-loaded state.
+            loaded = true;
         } catch (Exception ex) {
             Logger.printException(() -> "Failed to load watch stats", ex);
+            return;
         }
+        // Retry lifecycle registration here too: at init the context may still have been null.
+        registerLifecycleCallbacks();
     }
 
     private static void rollDateIfNeededLocked() {
@@ -498,7 +605,8 @@ public final class DailyWatchTracker {
         persistCurrentDayLocked(true);
         currentDateKey = WatchTimeMath.dayKey(today);
         todaySeconds = historySeconds.getOrDefault(currentDateKey, 0L);
-        subSecondMs = 0L;
+        // subSecondMs is deliberately carried over: the sub-second remainder is not whole
+        // seconds of the old day yet, so discarding it at midnight would lose watch time.
         lastVideoPositionMs = -1L;
         limitNotifiedDate = "";
         limitNotifiedHours = 0;
@@ -513,7 +621,8 @@ public final class DailyWatchTracker {
                         historySeconds.remove(key);
                         editor.remove(KEY_DAY_PREFIX + key);
                     }
-                } catch (Exception ignored) {
+                } catch (Exception ex) {
+                    Logger.printDebug(() -> "Removing broken watch stats key " + key + ": " + ex.getMessage());
                     historySeconds.remove(key);
                     editor.remove(KEY_DAY_PREFIX + key);
                 }

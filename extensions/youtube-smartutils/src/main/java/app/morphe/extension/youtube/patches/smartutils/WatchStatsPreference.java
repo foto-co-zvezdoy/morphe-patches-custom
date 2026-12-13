@@ -28,6 +28,7 @@ public class WatchStatsPreference extends Preference {
     {
         SmartUtilsSettings.init();
         setOnPreferenceClickListener(pref -> {
+            if (!SmartUtilsSettings.isEnabled()) return true;
             show7DaySummaryDialog();
             return true;
         });
@@ -56,10 +57,13 @@ public class WatchStatsPreference extends Preference {
     }
 
     private void updateSummary() {
-        setSummary(DailyWatchTracker.getTodayAndYesterdaySummary());
+        setSummary(SmartUtilsSettings.isEnabled()
+                ? DailyWatchTracker.getTodayAndYesterdaySummary()
+                : str("morphe_smart_utils_stats_disabled"));
     }
 
     private void show7DaySummaryDialog() {
+        if (!SmartUtilsSettings.isEnabled()) return;
         Context context = getContext();
         if (context == null) return;
         if (context instanceof Activity activity && (activity.isFinishing() || activity.isDestroyed())) {

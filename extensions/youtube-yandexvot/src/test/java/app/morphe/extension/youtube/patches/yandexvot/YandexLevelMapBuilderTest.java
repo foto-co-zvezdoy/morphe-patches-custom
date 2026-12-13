@@ -116,6 +116,16 @@ public class YandexLevelMapBuilderTest {
     }
 
     @Test
+    public void stallDetectionUsesTimeoutBoundary() {
+        assertFalse(YandexLevelMapBuilder.isStalled(29_000L, 0L,
+                YandexLevelMapBuilder.STALL_TIMEOUT_MS));
+        assertFalse(YandexLevelMapBuilder.isStalled(30_000L, 0L,
+                YandexLevelMapBuilder.STALL_TIMEOUT_MS));
+        assertTrue(YandexLevelMapBuilder.isStalled(30_001L, 0L,
+                YandexLevelMapBuilder.STALL_TIMEOUT_MS));
+    }
+
+    @Test
     public void windowSamplesForRate() {
         assertEquals(2205, YandexLevelMapBuilder.windowSamplesForRate(44100));
         assertEquals(2400, YandexLevelMapBuilder.windowSamplesForRate(48000));

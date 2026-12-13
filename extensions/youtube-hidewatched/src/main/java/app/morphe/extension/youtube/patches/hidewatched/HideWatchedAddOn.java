@@ -7,8 +7,6 @@
 
 package app.morphe.extension.youtube.patches.hidewatched;
 
-import androidx.annotation.Nullable;
-
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.patches.components.Filter;
 
@@ -35,8 +33,7 @@ public final class HideWatchedAddOn {
      * returned unchanged so class initialization of LithoFilterPatch cannot fail because of this
      * add-on.
      */
-    @Nullable
-    public static Filter[] appendFilter(@Nullable Filter[] existing) {
+    public static Filter[] appendFilter(Filter[] existing) {
         try {
             ensureInitialized();
 

@@ -11,6 +11,7 @@ import android.media.AudioFormat;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
+import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 
@@ -46,6 +47,8 @@ final class YandexLevelMapBuilder {
     static final int UNKNOWN = -1;
 
     private static final long CODEC_TIMEOUT_US = 10_000L;
+    /** Abort analysis when no new RMS window was published for this long. */
+    static final long STALL_TIMEOUT_MS = 30_000L;
     private static final double FULL_SCALE = 32768.0;
     private static final int INITIAL_CAPACITY = 1024;
 
@@ -206,9 +209,23 @@ final class YandexLevelMapBuilder {
             boolean outputDone = false;
             double sumSquares = 0.0;
             long sampleCount = 0L;
+            int lastSeenBuiltWindows = 0;
+            long lastProgressUptimeMs = SystemClock.uptimeMillis();
 
             while (!outputDone) {
                 if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                // Stall watchdog (same pattern as the uploader transcode): a
+                // decoder that stops publishing windows must not spin forever.
+                int publishedWindows = builtWindows;
+                if (publishedWindows != lastSeenBuiltWindows) {
+                    lastSeenBuiltWindows = publishedWindows;
+                    lastProgressUptimeMs = SystemClock.uptimeMillis();
+                } else if (isStalled(SystemClock.uptimeMillis(), lastProgressUptimeMs,
+                        STALL_TIMEOUT_MS)) {
+                    YandexVotLogger.log("Level map stall: no new windows for "
+                            + STALL_TIMEOUT_MS + "ms, aborting analysis");
                     return;
                 }
 
@@ -290,6 +307,8 @@ final class YandexLevelMapBuilder {
                 YandexVotLogger.log("Level map analysis failed, static duck fallback", ex);
             }
         } finally {
+            // Cleanup only below: stop/release failures must never mask the
+            // analysis result, so they are deliberately not logged.
             if (codec != null) {
                 try {
                     codec.stop();
@@ -361,6 +380,11 @@ final class YandexLevelMapBuilder {
     static int windowSamplesForRate(int sampleRate) {
         if (sampleRate <= 0) return 1;
         return Math.max(1, (int) Math.round(sampleRate * (WINDOW_MS / 1000.0)));
+    }
+
+    /** True when no progress was observed for longer than {@code timeoutMs}. */
+    static boolean isStalled(long nowMs, long lastProgressMs, long timeoutMs) {
+        return timeoutMs >= 0L && nowMs - lastProgressMs > timeoutMs;
     }
 
     private static int formatInt(MediaFormat format, String key, int defaultValue) {

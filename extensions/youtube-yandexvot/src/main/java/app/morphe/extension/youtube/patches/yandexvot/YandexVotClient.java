@@ -71,13 +71,21 @@ final class YandexVotClient {
     private static final long DEFAULT_SESSION_TTL_SEC = 3_600L;
     private static final long NETWORK_RETRY_BASE_MS = 2_000L;
     private static final long NETWORK_RETRY_MAX_MS = 15_000L;
+    /** Protobuf replies are tiny; anything past this is not a Yandex reply. */
+    static final long MAX_RESPONSE_BYTES = 16L * 1024L * 1024L;
 
     private static final char[] HEX_UPPER = "0123456789ABCDEF".toCharArray();
     private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
     private static final SecureRandom RANDOM = new SecureRandom();
 
     interface TranslationCallback {
-        void onSuccess(String mp3Url);
+        /**
+         * @param actuallyLively the voice that really produced the URL: false
+         *                       when a lively request fell back to standard
+         *                       voices, so callers cache/playback-key the URL
+         *                       under the voice that actually made it.
+         */
+        void onSuccess(String mp3Url, boolean actuallyLively);
         void onAudioRequested();
         void onFallbackNotice(String message);
         void onError(String message);
@@ -123,10 +131,11 @@ final class YandexVotClient {
         // Interrupting alone does not unblock a socket read; disconnecting does.
         HttpURLConnection conn = activeConnection;
         if (conn != null) {
+            // Cleanup only: disconnecting the cancelled connection (best effort;
+            // the interrupted task also observes the cancel flag).
             try {
                 conn.disconnect();
             } catch (Throwable ignored) {
-                // Best effort: the interrupted task also observes the cancel flag.
             }
         }
         YandexAudioUploader.disconnectActive();
@@ -254,7 +263,7 @@ final class YandexVotClient {
                     } else if (!YandexDubAudioPlayer.isAllowedMp3Url(url)) {
                         callback.onError(str("morphe_yandex_vot_error_invalid_url"));
                     } else {
-                        callback.onSuccess(url);
+                        callback.onSuccess(url, lively);
                     }
                     return;
                 }
@@ -299,8 +308,10 @@ final class YandexVotClient {
                                     }
 
                                     @Override
-                                    public byte[] putProtobuf(String path, byte[] reqBody, Session s) throws IOException {
-                                        return sendProtobuf("PUT", path, reqBody, s, null);
+                                    public byte[] putProtobufStreaming(String path, long contentLength,
+                                                                       YandexProto.BodyWriter writer,
+                                                                       Session s) throws IOException {
+                                        return sendProtobufStreaming(path, contentLength, writer, s);
                                     }
                                 },
                                 cancelled
@@ -316,6 +327,11 @@ final class YandexVotClient {
                             }
                         });
                         if (!sleepBackoff(pollDelayMs, deadlineMs, cancelled)) {
+                            // Never vanish silently after a finished upload: a
+                            // non-cancelled failure here is the overall timeout.
+                            if (!cancelled.get()) {
+                                callback.onError(str("morphe_yandex_vot_error_timeout"));
+                            }
                             return;
                         }
                         continue;
@@ -402,7 +418,8 @@ final class YandexVotClient {
         int statusCode;
         try {
             statusCode = Integer.parseInt(code);
-        } catch (NumberFormatException ignored) {
+        } catch (NumberFormatException parseEx) {
+            YandexVotLogger.log("Unparsable HTTP status in error message, treating as retryable", parseEx);
             return true;
         }
         return statusCode >= 500 || statusCode == 408 || statusCode == 429;
@@ -531,14 +548,8 @@ final class YandexVotClient {
                 throw new IOException("HTTP " + code);
             }
 
-            try (InputStream is = conn.getInputStream();
-                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[4096];
-                int read;
-                while ((read = is.read(buf)) != -1) {
-                    out.write(buf, 0, read);
-                }
-                return out.toByteArray();
+            try (InputStream is = conn.getInputStream()) {
+                return readCappedBody(is, MAX_RESPONSE_BYTES);
             }
         } finally {
             if (activeConnection == conn) {
@@ -548,6 +559,127 @@ final class YandexVotClient {
                 conn.disconnect();
             }
         }
+    }
+
+    /**
+     * PUTs a streamed protobuf body without materializing it in memory. The
+     * request is HMAC-signed over the whole body, so the repeatable
+     * {@link YandexProto.BodyWriter} runs twice: once into a hashing stream to
+     * compute the signature, then once into the connection itself. The WAV part
+     * is re-read from its file for the second pass instead of being copied.
+     */
+    private byte[] sendProtobufStreaming(
+            String path,
+            long contentLength,
+            YandexProto.BodyWriter writer,
+            @Nullable Session session
+    ) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            Mac mac = newMac();
+            OutputStream hashing = new OutputStream() {
+                @Override
+                public void write(int b) {
+                    mac.update((byte) b);
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) {
+                    mac.update(b, off, len);
+                }
+            };
+            writer.writeTo(hashing);
+            hashing.flush();
+            String signature = toLowerHex(mac.doFinal());
+
+            URL url = new URL(HOST + path);
+            conn = (HttpURLConnection) url.openConnection();
+            activeConnection = conn;
+            conn.setRequestMethod("PUT");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setUseCaches(false);
+            conn.setFixedLengthStreamingMode(contentLength);
+
+            conn.setRequestProperty("User-Agent", USER_AGENT);
+            conn.setRequestProperty("Accept", "application/x-protobuf");
+            conn.setRequestProperty("Accept-Language", "en");
+            conn.setRequestProperty("Content-Type", "application/x-protobuf");
+            conn.setRequestProperty("Sec-Fetch-Mode", "no-cors");
+            conn.setRequestProperty("Pragma", "no-cache");
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("sec-ch-ua", SEC_CH_UA);
+            conn.setRequestProperty("sec-ch-ua-full-version-list", SEC_CH_UA_FULL);
+            conn.setRequestProperty("Vtrans-Signature", signature);
+
+            if (session != null) {
+                String token = session.uuid + ":" + path + ":" + COMPONENT_VERSION;
+                String tokenSig = hmacSha256Hex(token.getBytes(StandardCharsets.UTF_8));
+                conn.setRequestProperty("Sec-Vtrans-Sk", session.secretKey);
+                conn.setRequestProperty("Sec-Vtrans-Token", tokenSig + ":" + token);
+            }
+
+            try (OutputStream os = conn.getOutputStream()) {
+                writer.writeTo(os);
+            }
+
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + code);
+            }
+
+            try (InputStream is = conn.getInputStream()) {
+                return readCappedBody(is, MAX_RESPONSE_BYTES);
+            }
+        } finally {
+            if (activeConnection == conn) {
+                activeConnection = null;
+            }
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /**
+     * Reads a response body up to {@code maxBytes}; exceeding the cap is an
+     * {@link IOException} instead of an unbounded in-memory accumulation.
+     */
+    static byte[] readCappedBody(InputStream in, long maxBytes) throws IOException {
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            long total = 0L;
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                total += read;
+                if (total > maxBytes) {
+                    throw new IOException("Response body exceeds " + maxBytes + " bytes");
+                }
+                out.write(buf, 0, read);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private static Mac newMac() throws IOException {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(HMAC_KEY.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return mac;
+        } catch (Exception ex) {
+            throw new IOException("HMAC-SHA256 init failed", ex);
+        }
+    }
+
+    private static String toLowerHex(byte[] raw) {
+        char[] hex = new char[raw.length * 2];
+        for (int i = 0; i < raw.length; i++) {
+            int v = raw[i] & 0xFF;
+            hex[i * 2] = HEX_LOWER[v >>> 4];
+            hex[i * 2 + 1] = HEX_LOWER[v & 0x0F];
+        }
+        return new String(hex);
     }
 
     private static String hmacSha256Hex(byte[] data) throws IOException {

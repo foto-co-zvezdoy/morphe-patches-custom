@@ -12,6 +12,11 @@ import android.os.SystemClock;
 import androidx.annotation.Nullable;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.function.Predicate;
 
 import app.morphe.extension.shared.StringTrieSearch;
 import app.morphe.extension.shared.patches.BaseVideoInformation;
@@ -36,8 +41,7 @@ public final class HideWatchedLithoFilter extends Filter {
      * How long a navigation decision is reused. One layout pass filters many elements and the
      * underlying navigation state cannot change during it, while
      * {@code NavigationButton.getSelectedNavigationButton()} can block the layout thread
-     * waiting for the navigation bar latch. The Litho layout thread pool is forced to a single
-     * thread by the Litho filter patch, so no synchronization is needed for this cache.
+     * waiting for the navigation bar latch.
      */
     private static final long NAV_DECISION_CACHE_TTL_MS = 100L;
 
@@ -57,6 +61,7 @@ public final class HideWatchedLithoFilter extends Filter {
 
     private final StringFilterGroup containsFilter = new StringFilterGroup(
             HideWatchedSettings.HIDE_WATCHED_ENABLED,
+            "modern_type_shelf_header_content.e",
             "shorts_lockup_cell.e",
             "video_card.e"
     );
@@ -78,9 +83,16 @@ public final class HideWatchedLithoFilter extends Filter {
 
     private final ByteArrayFilterGroupList watchedProgressMarkers = new ByteArrayFilterGroupList();
 
-    @Nullable
-    private Boolean cachedNavDecision;
-    private long cachedNavDecisionRealtimeMs;
+    // Two cache slots keyed by ContextInterface.isHomeFeedOrRelatedVideo() (slot 0 = false,
+    // slot 1 = true), guarded by navCacheLock. Only the blocking navigation-button result is
+    // cached: while going back, getSelectedNavigationButton(contextInterface) returns a
+    // different button for home-feed elements than for others, so decisions for different
+    // keys must never share a slot. The lock is only held for the short slot reads/writes;
+    // the blocking lookup itself runs outside it.
+    private final Object navCacheLock = new Object();
+    private final boolean[] navCacheValid = new boolean[2];
+    private final boolean[] navCacheDecision = new boolean[2];
+    private final long[] navCacheRealtimeMs = new long[2];
 
     public HideWatchedLithoFilter() {
         addPathCallbacks(startsWithFilter, containsFilter);
@@ -126,72 +138,150 @@ public final class HideWatchedLithoFilter extends Filter {
             return false;
         }
 
-        String videoId = BufferPhraseFilter.extractVideoIdFromBuffer(buffer);
-        if (videoId == null) {
-            videoId = extractVideoIdFromBuffer(buffer);
-        }
-        if (videoId != null) {
-            return WatchedVideosTracker.isWatched(videoId);
+        // A card is hidden when any video id readable from its buffer is in the watched
+        // database. When no readable id is watched (including when an id was read but is
+        // not watched), thumbnail progress markers are still checked as a fallback: a
+        // progress bar means the video was (partly) watched even without a database hit.
+        List<String> candidates = extractVideoIdCandidatesFromBuffer(buffer);
+        if (anyCandidateWatched(candidates, WatchedVideosTracker::isWatched)) {
+            return true;
         }
 
-        // Fallback only when no video ID could be read from the card: a thumbnail progress
-        // marker means the video was (partly) watched even without an ID to look up.
         return watchedProgressMarkers.check(buffer).isFiltered();
     }
 
     // Cheap state first, the potentially blocking navigation-button lookup absolutely last.
-    // Decisions that do not depend on the element itself are cached briefly (see
-    // NAV_DECISION_CACHE_TTL_MS); the unknown-tab fallback below depends on the element, so
-    // it is deliberately not cached and may not reuse another element's result.
+    // The cheap branches run on every call and their results are never cached; only the
+    // navigation-button result of the last branch is cached, keyed by
+    // isHomeFeedOrRelatedVideo() (see the cache fields above).
     private boolean isActiveForFeedContext(ContextInterface contextInterface) {
-        Boolean cached = cachedNavDecision;
-        if (cached != null
-                && SystemClock.elapsedRealtime() - cachedNavDecisionRealtimeMs < NAV_DECISION_CACHE_TTL_MS) {
-            return cached;
-        }
-
-        final boolean active;
         if (PlayerType.getCurrent().isMaximizedOrFullscreen()) {
             // Related videos under the player are treated as recommendations.
-            active = true;
+            return true;
         } else if (NavigationBar.isSearchBarBehindShortsPlayer()) {
             // Search results behind the Shorts player are not showing the search bar, but are
             // still search results, so they follow the in-search setting.
-            active = HideWatchedSettings.HIDE_WATCHED_IN_SEARCH.get();
+            return HideWatchedSettings.HIDE_WATCHED_IN_SEARCH.get();
         } else if (NavigationBar.isSearchBarActive()) {
-            active = HideWatchedSettings.HIDE_WATCHED_IN_SEARCH.get();
+            return HideWatchedSettings.HIDE_WATCHED_IN_SEARCH.get();
         } else if (NavigationBar.isBackButtonVisible()) {
             // Never hide inside subpages opened from tabs (e.g., Playlists, History, Watch Later, Channel lists).
-            active = false;
-        } else {
-            NavigationBar.NavigationButton selectedNavButton =
-                    NavigationBar.NavigationButton.getSelectedNavigationButton(contextInterface);
-            if (selectedNavButton == null) {
-                return contextInterface.isHomeFeedOrRelatedVideo();
-            }
-            // Never hide in Library (History / Playlists), Watch Later, Series, or Notifications.
-            active = selectedNavButton == NavigationBar.NavigationButton.HOME
-                    || selectedNavButton == NavigationBar.NavigationButton.SUBSCRIPTIONS;
+            return false;
         }
 
-        cachedNavDecision = active;
-        // Stamp after computing: the navigation lookup above may block for up to ~120ms, and
-        // that waiting time must not eat into the cache lifetime.
-        cachedNavDecisionRealtimeMs = SystemClock.elapsedRealtime();
+        final boolean homeFeedKey = contextInterface != null
+                && contextInterface.isHomeFeedOrRelatedVideo();
+        final int slot = homeFeedKey ? 1 : 0;
+        final long nowMs = SystemClock.elapsedRealtime();
+        synchronized (navCacheLock) {
+            if (navCacheValid[slot] && nowMs - navCacheRealtimeMs[slot] < NAV_DECISION_CACHE_TTL_MS) {
+                return navCacheDecision[slot];
+            }
+        }
+
+        NavigationBar.NavigationButton selectedNavButton = contextInterface != null
+                ? NavigationBar.NavigationButton.getSelectedNavigationButton(contextInterface)
+                : NavigationBar.NavigationButton.getSelectedNavigationButton();
+        // Never hide in Library (History / Playlists), Watch Later, Series, or Notifications.
+        // An unknown tab falls back to the same key the cache slot is stored under.
+        final boolean active = selectedNavButton == null
+                ? homeFeedKey
+                : selectedNavButton == NavigationBar.NavigationButton.HOME
+                        || selectedNavButton == NavigationBar.NavigationButton.SUBSCRIPTIONS;
+
+        synchronized (navCacheLock) {
+            navCacheValid[slot] = true;
+            navCacheDecision[slot] = active;
+            // Stamp after computing: the navigation lookup above may block for up to ~120ms, and
+            // that waiting time must not eat into the cache lifetime.
+            navCacheRealtimeMs[slot] = SystemClock.elapsedRealtime();
+        }
         return active;
     }
 
     /**
-     * Generalized fallback scan for a video ID in a thumbnail URL path segment:
-     * {@code /vi/<id>/}, {@code /vi_webp/<id>/} or any other {@code /vi_<word>/<id>/} variant.
-     * The canonical {@link BufferPhraseFilter#extractVideoIdFromBuffer(byte[])} only covers the
+     * Pure decision used by {@link #isFiltered}: true when any candidate id is watched.
+     */
+    static boolean anyCandidateWatched(Collection<String> candidates,
+                                       Predicate<String> watchedPredicate) {
+        for (String candidate : candidates) {
+            if (watchedPredicate.test(candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Collects every distinct video id readable from the buffer: the canonical
+     * {@code https://i.ytimg.com/vi/<id>} candidate(s) of
+     * {@link BufferPhraseFilter#extractVideoIdFromBuffer(byte[])} plus the boundary-aware
+     * fallback candidates of {@code /vi(?:_\w+)?/<id>}. A candidate only counts when a valid
+     * id boundary follows it (end of buffer, or a byte that cannot be part of a video id),
+     * so an id embedded in a longer token is never mistaken for a thumbnail id. For the
+     * canonical candidate the boundary is checked manually against its occurrence in the
+     * buffer, because the canonical extractor does not check the following byte.
+     */
+    static List<String> extractVideoIdCandidatesFromBuffer(@Nullable byte[] buffer) {
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        if (buffer == null) {
+            return new ArrayList<>(candidates);
+        }
+
+        String canonVideoId = BufferPhraseFilter.extractVideoIdFromBuffer(buffer);
+        if (canonVideoId != null && hasCanonIdBoundaryOccurrence(buffer, canonVideoId)) {
+            candidates.add(canonVideoId);
+        }
+        candidates.addAll(collectFallbackVideoIds(buffer));
+        return new ArrayList<>(candidates);
+    }
+
+    private static boolean hasCanonIdBoundaryOccurrence(byte[] buffer, String canonVideoId) {
+        final byte[] idBytes = canonVideoId.getBytes(StandardCharsets.US_ASCII);
+        final int idLength = idBytes.length;
+        for (int i = 0; i <= buffer.length - idLength; i++) {
+            boolean matches = true;
+            for (int j = 0; j < idLength; j++) {
+                if (buffer[i + j] != idBytes[j]) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches && hasVideoIdBoundaryAfter(buffer, i + idLength)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Pure boundary check: an id must be followed by the end of the buffer or by a byte
+     * that is not a video id character ({@code [A-Za-z0-9_-]}).
+     */
+    static boolean hasVideoIdBoundaryAfter(@Nullable byte[] buffer, int idEnd) {
+        return buffer != null && idEnd >= 0
+                && (idEnd >= buffer.length || !isVideoIdByte(buffer[idEnd]));
+    }
+
+    /**
+     * Generalized fallback scan for video ids in thumbnail URL path segments:
+     * {@code /vi/<id>/}, {@code /vi_webp/<id>}, {@code /vi_lc/<id>} or any other
+     * {@code /vi_<word>/<id>/} variant. The canonical
+     * {@link BufferPhraseFilter#extractVideoIdFromBuffer(byte[])} only covers the
      * {@code https://i.ytimg.com/vi/} prefix, so buffers with other hosts/suffixes land here.
-     * Pure helper: byte array in, video ID (validated with
+     * Pure helper: byte array in, boundary-validated video ids (see
      * {@link BaseVideoInformation#isVideoId(byte[], int)}) out.
      */
     @Nullable
     static String extractVideoIdFromBuffer(@Nullable byte[] buffer) {
         if (buffer == null) return null;
+
+        List<String> fallbackIds = collectFallbackVideoIds(buffer);
+        return fallbackIds.isEmpty() ? null : fallbackIds.get(0);
+    }
+
+    private static List<String> collectFallbackVideoIds(byte[] buffer) {
+        LinkedHashSet<String> ids = new LinkedHashSet<>();
 
         final int len = buffer.length;
         final int idLength = BaseVideoInformation.VIDEO_ID_LENGTH;
@@ -217,23 +307,32 @@ public final class HideWatchedLithoFilter extends Filter {
             if (idStart < 0 || idStart + idLength > len) {
                 continue;
             }
-            // Require a path boundary (or end of buffer) after the ID, so IDs embedded in
-            // longer query tokens are not mistaken for thumbnail URLs.
-            if (idStart + idLength < len && buffer[idStart + idLength] != '/') {
+            // Require an id boundary after the id (end of buffer or a byte that cannot be
+            // part of a video id), so ids embedded in longer tokens are not mistaken for
+            // thumbnail URLs, while query strings directly after the id still count.
+            if (!hasVideoIdBoundaryAfter(buffer, idStart + idLength)) {
                 continue;
             }
             if (!BaseVideoInformation.isVideoId(buffer, idStart)) {
                 continue;
             }
-            return new String(buffer, idStart, idLength, StandardCharsets.US_ASCII);
+            ids.add(new String(buffer, idStart, idLength, StandardCharsets.US_ASCII));
         }
-        return null;
+        return new ArrayList<>(ids);
     }
 
     private static boolean isWordByte(byte b) {
         return (b >= 'A' && b <= 'Z')
                 || (b >= 'a' && b <= 'z')
                 || (b >= '0' && b <= '9')
+                || b == '_';
+    }
+
+    private static boolean isVideoIdByte(byte b) {
+        return (b >= 'A' && b <= 'Z')
+                || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '-'
                 || b == '_';
     }
 }

@@ -89,7 +89,7 @@ private val HIDE_WATCHED_STRINGS_EN = mapOf(
     "morphe_hide_watched_screen_summary" to "Hide already watched videos from your recommendations",
     "morphe_hide_watched_cat_general" to "General",
     "morphe_hide_watched_enabled_title" to "Hide watched videos",
-    "morphe_hide_watched_enabled_summary" to "Hide watched videos from recommendations, subscriptions and related videos. Live streams are never tracked, and when a card carries no readable video ID, thumbnail progress markers are used as a fallback.",
+    "morphe_hide_watched_enabled_summary" to "Hide watched videos from recommendations, subscriptions and related videos. Live streams are never tracked, and a card whose ID is not in the database is still checked for thumbnail progress markers.",
     "morphe_hide_watched_threshold_title" to "Mark as watched after...",
     "morphe_hide_watched_threshold_summary" to "Current threshold: %s",
     "morphe_hide_watched_in_search_title" to "Also hide in search",
@@ -107,7 +107,7 @@ private val HIDE_WATCHED_STRINGS_RU = mapOf(
     "morphe_hide_watched_screen_summary" to "Скрывать уже просмотренные видео из ленты рекомендаций",
     "morphe_hide_watched_cat_general" to "Основные",
     "morphe_hide_watched_enabled_title" to "Скрывать просмотренные видео",
-    "morphe_hide_watched_enabled_summary" to "Убирать просмотренные видео из рекомендаций, подписок и похожих видео. Прямые трансляции не отслеживаются, а если в карточке не читается ID видео, как запасной вариант используются маркеры прогресса на миниатюре.",
+    "morphe_hide_watched_enabled_summary" to "Убирать просмотренные видео из рекомендаций, подписок и похожих видео. Прямые трансляции не отслеживаются, а карточка, ID которой нет в базе, всё равно проверяется по маркерам прогресса на миниатюре.",
     "morphe_hide_watched_threshold_title" to "Считать просмотренным через…",
     "morphe_hide_watched_threshold_summary" to "Текущий порог: %s",
     "morphe_hide_watched_in_search_title" to "Скрывать также в поиске",
@@ -123,7 +123,7 @@ private val HIDE_WATCHED_STRINGS_RU = mapOf(
 @Suppress("unused")
 val hideWatchedVideosPatch = patch(
     name = "Hide watched videos",
-    description = "Hides watched videos from recommendations. Live streams are never tracked; a video played to the end (including Shorts) is always marked watched. When a card carries no readable video ID, thumbnail progress markers are used as a fallback. Requires the official Morphe patches.",
+    description = "Hides watched videos from recommendations. Live streams are never tracked; a video played to the end (including Shorts) is always marked watched. Cards whose ID is not in the watched database are still checked for thumbnail progress markers. Requires the official Morphe patches.",
 ) {
     extendWith("extensions/youtube-hidewatched.mpe")
 
@@ -205,8 +205,17 @@ val hideWatchedVideosPatch = patch(
         val clinitFingerprint = LithoFilterInitFingerprint
         // Other patches may have modified LithoFilterPatch.<clinit> using this fingerprint;
         // re-match so instruction indexes are up to date.
-        clinitFingerprint.clearMatch()
-        val clinitMethod = clinitFingerprint.method
+        val clinitMethod = try {
+            clinitFingerprint.clearMatch()
+            clinitFingerprint.method
+        } catch (ex: Exception) {
+            // This add-on cannot declare a dependency on the official patches, and the shared
+            // Litho filter patch (with patch_getFilterArray()) only exists in the dex once
+            // they are enabled. Report that requirement instead of a raw fingerprint error.
+            throw PatchException(
+                "Hide Watched Videos requires the official Morphe patches (Settings + Litho) — fingerprint not found"
+            )
+        }
         if (clinitMethod.name != "<clinit>") {
             throw PatchException("Unexpected LithoFilterPatch init method: ${clinitMethod.name}")
         }

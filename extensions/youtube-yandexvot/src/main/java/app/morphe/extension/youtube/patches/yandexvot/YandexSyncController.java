@@ -49,12 +49,24 @@ final class YandexSyncController {
         final long targetPositionMs;
         /** videoPos - dubPos at decision time (positive = dub is behind). */
         final long driftMs;
+        /**
+         * True only when this HARD_SEEK replaces a RESUME_AFTER_BUFFERING: the dub
+         * is currently paused for buffering, so the caller must also restart it
+         * after a successful seek. Failed seeks (see the player) must not start it.
+         */
+        final boolean resumeAfterSeek;
 
         Decision(DecisionType type, float speed, long targetPositionMs, long driftMs) {
+            this(type, speed, targetPositionMs, driftMs, false);
+        }
+
+        Decision(DecisionType type, float speed, long targetPositionMs, long driftMs,
+                 boolean resumeAfterSeek) {
             this.type = type;
             this.speed = speed;
             this.targetPositionMs = targetPositionMs;
             this.driftMs = driftMs;
+            this.resumeAfterSeek = resumeAfterSeek;
         }
 
         @Override
@@ -83,10 +95,21 @@ final class YandexSyncController {
      * only re-baselines and the drift check decides instead.
      */
     static final long MAX_USER_SEEK_DETECT_GAP_MS = 2_000L;
+    /**
+     * A user seek with drift beyond this bypasses the 3 s hard-seek cooldown
+     * (the user visibly jumped far away; waiting out the cooldown would leave
+     * the dub playing the wrong segment for seconds). Drift-driven hard seeks
+     * keep the full cooldown.
+     */
+    static final long USER_SEEK_COOLDOWN_BYPASS_DRIFT_MS = 5_000L;
+    private static final float SPEED_CHANGE_EPSILON = 0.001f;
 
     private boolean hasLastVideoPos;
     private long lastVideoPosMs;
     private long lastTickNowMs;
+    /** Base speed seen on the previous tick (range-based user-seek detection). */
+    private boolean hasLastBaseSpeed;
+    private float lastBaseSpeed = 1.0f;
     /** Wall time when the video position last changed (freeze detection). */
     private long lastVideoChangeNowMs;
     private long lastDistinctVideoPosMs;
@@ -103,6 +126,8 @@ final class YandexSyncController {
         hasLastVideoPos = false;
         lastVideoPosMs = 0L;
         lastTickNowMs = 0L;
+        hasLastBaseSpeed = false;
+        lastBaseSpeed = 1.0f;
         lastVideoChangeNowMs = 0L;
         lastDistinctVideoPosMs = 0L;
         hasLastHardSeek = false;
@@ -134,6 +159,36 @@ final class YandexSyncController {
     }
 
     /**
+     * Enters the buffering-paused state on behalf of the manager's freeze
+     * watchdog (which polls positions directly when video-time ticks stop
+     * arriving). This controller remains the single source of truth for the
+     * buffering-paused flag: the manager keeps no mirror of it, and the next
+     * movement tick emits the matching RESUME decision through here.
+     *
+     * @return true only on the transition into the paused state
+     */
+    boolean enterBufferingPause(long videoPosMs, long nowMs) {
+        if (bufferingPaused) return false;
+        bufferingPaused = true;
+        bufferingPausedVideoPosMs = videoPosMs;
+        // Anchor freeze detection at the watchdog's observation so a later
+        // resume measurement does not reuse a stale change timestamp.
+        lastVideoChangeNowMs = nowMs;
+        return true;
+    }
+
+    /**
+     * Forgets the last hard-seek time. Used when the player refuses/fails a seek
+     * (e.g. target at or beyond the dub duration): a failed seek must not burn
+     * the cooldown, decided by the caller from the seek result (item 20 choice:
+     * boolean result + this explicit clear, documented at the call site).
+     */
+    void clearHardSeekCooldown() {
+        hasLastHardSeek = false;
+        lastHardSeekNowMs = 0L;
+    }
+
+    /**
      * Decides what to do on one video-time tick.
      *
      * @param videoPosMs current YouTube position
@@ -154,8 +209,16 @@ final class YandexSyncController {
         boolean videoMoved = hasLastVideoPos && videoPosMs != lastDistinctVideoPosMs;
         long elapsedMs = hasLastVideoPos ? Math.max(0L, nowMs - lastTickNowMs) : 0L;
         long actualDeltaMs = hasLastVideoPos ? videoPosMs - lastVideoPosMs : 0L;
-        double expectedDeltaMs = elapsedMs * (double) base;
-        double unexplainedJumpMs = actualDeltaMs - expectedDeltaMs;
+        // The base speed may have changed mid-interval (the user picked a new
+        // speed): expected playback delta is a range between the previous and
+        // current base speeds, and a tick that changed speed is not trusted
+        // for user-seek detection at all (see below).
+        boolean baseSpeedChanged = !hasLastBaseSpeed
+                || Math.abs(base - lastBaseSpeed) > SPEED_CHANGE_EPSILON;
+        double unexplainedJumpMs = unexplainedJumpMs(actualDeltaMs, elapsedMs,
+                hasLastBaseSpeed ? lastBaseSpeed : base, base);
+        double userSeekThresholdMs = userSeekThresholdMs(elapsedMs,
+                hasLastBaseSpeed ? lastBaseSpeed : base, base);
 
         // Publish tracking for the next tick before any return below.
         if (!hasLastVideoPos || videoMoved) {
@@ -165,6 +228,8 @@ final class YandexSyncController {
         hasLastVideoPos = true;
         lastVideoPosMs = videoPosMs;
         lastTickNowMs = nowMs;
+        hasLastBaseSpeed = true;
+        lastBaseSpeed = base;
 
         if (!videoPlaying) {
             // User-paused (or not started): nothing to sync, and the baseline
@@ -175,8 +240,15 @@ final class YandexSyncController {
         }
 
         // Resume from our own buffering pause as soon as the video moves again.
+        // The same tick evaluates drift: a dub that fell far behind while
+        // buffering gets one hard seek together with the resume instead of
+        // resuming at the stale position first (resumeAfterSeek tells the
+        // caller to restart the paused dub after the seek).
         if (bufferingPaused && videoPosMs != bufferingPausedVideoPosMs) {
             bufferingPaused = false;
+            if (Math.abs(driftMs) > HARD_SEEK_THRESHOLD_MS && hardSeekCooldownElapsed(nowMs)) {
+                return hardSeek(videoPosMs, driftMs, base, nowMs, true);
+            }
             emitSpeed(base, nowMs, true);
             return new Decision(DecisionType.RESUME_AFTER_BUFFERING, base, -1L, driftMs);
         }
@@ -192,10 +264,16 @@ final class YandexSyncController {
 
         // User seek: the video position jumped by far more than playback
         // speed over the elapsed wall time can explain, while the dub plays.
-        if (dubPlaying && !bufferingPaused
+        // Skipped on ticks where the base speed changed (the range above is
+        // already generous there, and a speed pick must not look like a seek),
+        // and only hard-seeks when the dub is actually displaced by more than
+        // the deadband; a far user seek (|drift| > 5 s) bypasses the cooldown.
+        boolean userSeekCooldownBypass = Math.abs(driftMs) > USER_SEEK_COOLDOWN_BYPASS_DRIFT_MS;
+        if (dubPlaying && !bufferingPaused && !baseSpeedChanged
                 && elapsedMs <= MAX_USER_SEEK_DETECT_GAP_MS
-                && Math.abs(unexplainedJumpMs) > USER_SEEK_JUMP_MS
-                && hardSeekCooldownElapsed(nowMs)) {
+                && Math.abs(driftMs) > DEADBAND_MS
+                && Math.abs(unexplainedJumpMs) > userSeekThresholdMs
+                && (userSeekCooldownBypass || hardSeekCooldownElapsed(nowMs))) {
             return hardSeek(videoPosMs, driftMs, base, nowMs);
         }
 
@@ -212,10 +290,44 @@ final class YandexSyncController {
     }
 
     private Decision hardSeek(long videoPosMs, long driftMs, float base, long nowMs) {
+        return hardSeek(videoPosMs, driftMs, base, nowMs, false);
+    }
+
+    private Decision hardSeek(long videoPosMs, long driftMs, float base, long nowMs,
+                              boolean resumeAfterSeek) {
         hasLastHardSeek = true;
         lastHardSeekNowMs = nowMs;
         emitSpeed(base, nowMs, true);
-        return new Decision(DecisionType.HARD_SEEK, base, videoPosMs, driftMs);
+        return new Decision(DecisionType.HARD_SEEK, base, videoPosMs, driftMs, resumeAfterSeek);
+    }
+
+    /**
+     * Signed part of {@code actualDeltaMs} that playback at any speed between
+     * the previous and current base speed cannot explain over {@code elapsedMs}:
+     * 0 inside [{@code elapsed*min}, {@code elapsed*max}], otherwise the distance
+     * to the nearest bound. Pure, for the user-seek regression tests.
+     */
+    static double unexplainedJumpMs(long actualDeltaMs, long elapsedMs,
+                                    float lastBaseSpeed, float currentBaseSpeed) {
+        float last = clampSpeed(lastBaseSpeed);
+        float current = clampSpeed(currentBaseSpeed);
+        double low = elapsedMs * (double) Math.min(last, current);
+        double high = elapsedMs * (double) Math.max(last, current);
+        if (actualDeltaMs > high) return actualDeltaMs - high;
+        if (actualDeltaMs < low) return actualDeltaMs - low;
+        return 0.0;
+    }
+
+    /**
+     * User-seek detection threshold: at least {@link #USER_SEEK_JUMP_MS}, scaled
+     * by 20% of the largest explainable playback delta so high speeds (8x over
+     * a 2 s tick gap explains 16 s of movement) do not false-trigger on jitter.
+     */
+    static double userSeekThresholdMs(long elapsedMs, float lastBaseSpeed, float currentBaseSpeed) {
+        float last = clampSpeed(lastBaseSpeed);
+        float current = clampSpeed(currentBaseSpeed);
+        double expectedMaxDeltaMs = elapsedMs * (double) Math.max(last, current);
+        return Math.max((double) USER_SEEK_JUMP_MS, 0.2 * expectedMaxDeltaMs);
     }
 
     private boolean hardSeekCooldownElapsed(long nowMs) {

@@ -92,6 +92,42 @@ public class WatchTimeMathTest {
     }
 
     @Test
+    public void splitDeltaAtMidnightWithoutCrossing() {
+        // 10:00 into the day, 1s delta: everything stays on the same day.
+        assertArrayEquals(new long[]{1_000L, 0L},
+                WatchTimeMath.splitDeltaAtMidnight(1_000L, 36_000_000L));
+        assertArrayEquals(new long[]{0L, 0L},
+                WatchTimeMath.splitDeltaAtMidnight(0L, 36_000_000L));
+    }
+
+    @Test
+    public void splitDeltaAtMidnightCrossing() {
+        // Starts 500ms before midnight with a 2s delta: 500ms to the old day, 1500ms to the new.
+        long dayMs = 86_400_000L;
+        assertArrayEquals(new long[]{500L, 1_500L},
+                WatchTimeMath.splitDeltaAtMidnight(2_000L, dayMs - 500L));
+        // Exactly reaching midnight leaves nothing for the new day.
+        assertArrayEquals(new long[]{500L, 0L},
+                WatchTimeMath.splitDeltaAtMidnight(500L, dayMs - 500L));
+        // Starting exactly at midnight: everything belongs to the new day.
+        assertArrayEquals(new long[]{1_000L, 0L},
+                WatchTimeMath.splitDeltaAtMidnight(1_000L, 0L));
+    }
+
+    @Test
+    public void splitDeltaAtMidnightClampsInvalidInputs() {
+        long dayMs = 86_400_000L;
+        assertArrayEquals(new long[]{0L, 0L},
+                WatchTimeMath.splitDeltaAtMidnight(-5L, dayMs - 500L));
+        // msIntoDay is normalized into [0, DAY_MS): a full day wraps to midnight.
+        assertArrayEquals(new long[]{1_000L, 0L},
+                WatchTimeMath.splitDeltaAtMidnight(1_000L, dayMs));
+        // A delta longer than the remaining day keeps the overflow for the next day.
+        assertArrayEquals(new long[]{dayMs, 1_000L},
+                WatchTimeMath.splitDeltaAtMidnight(dayMs + 1_000L, 0L));
+    }
+
+    @Test
     public void dayRolloverDetectsNewDay() {
         LocalDate today = LocalDate.of(2026, 12, 12);
         assertFalse(WatchTimeMath.isNewDay("2026-12-12", today));

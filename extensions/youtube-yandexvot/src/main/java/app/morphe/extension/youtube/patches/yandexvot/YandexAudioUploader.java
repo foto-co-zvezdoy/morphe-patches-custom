@@ -70,6 +70,10 @@ final class YandexAudioUploader {
     private static final long STALL_TIMEOUT_MS = 30_000L;
     private static final long TEMP_FILE_MAX_AGE_MS = 24L * 60L * 60L * 1000L;
     private static final int UPLOAD_STREAM_BUFFER_BYTES = 256 * 1024;
+    /** Player JSON replies are far smaller; past this the body is not a reply. */
+    private static final long MAX_PLAYER_RESPONSE_BYTES = 16L * 1024L * 1024L;
+    /** Decoder EOS grace: wall-clock budget for a final TRY_AGAIN_LATER stall. */
+    private static final long DECODER_EOS_TIMEOUT_MS = 5_000L;
 
     @Nullable
     private static volatile HttpURLConnection activeConnection;
@@ -95,7 +99,15 @@ final class YandexAudioUploader {
 
     interface SessionProvider {
         YandexVotClient.Session getSession() throws IOException;
-        byte[] putProtobuf(String path, byte[] body, YandexVotClient.Session session) throws IOException;
+
+        /**
+         * PUTs a protobuf request body streamed from {@code writer} (invoked
+         * once for signing, once for sending) instead of a materialized byte
+         * array, so a ~5 MB upload part is never held in memory in copies.
+         */
+        byte[] putProtobufStreaming(String path, long contentLength,
+                                    YandexProto.BodyWriter writer,
+                                    YandexVotClient.Session session) throws IOException;
     }
 
     private static final class AudioStreamInfo {
@@ -141,6 +153,16 @@ final class YandexAudioUploader {
 
     private YandexAudioUploader() {}
 
+    /**
+     * Temp-file name component for a video id: anything outside
+     * {@code [A-Za-z0-9_-]} becomes '_', so a hostile/malformed id can never
+     * escape the cache directory or collide with another file kind.
+     */
+    static String sanitizeVideoIdForFile(@Nullable String videoId) {
+        if (videoId == null) return "";
+        return videoId.replaceAll("[^A-Za-z0-9_-]", "_");
+    }
+
     static void uploadVideoAudio(
             Context context,
             String videoId,
@@ -156,7 +178,7 @@ final class YandexAudioUploader {
         if (swept > 0) {
             YandexVotLogger.log("Swept " + swept + " stale Yandex VOT temp file(s)");
         }
-        String suffix = videoId + "_" + System.currentTimeMillis();
+        String suffix = sanitizeVideoIdForFile(videoId) + "_" + System.currentTimeMillis();
         File srcFile = new File(cacheDir, "yandex_vot_src_" + suffix + ".tmp");
         File wavFile = new File(cacheDir, "yandex_vot_wav_" + suffix + ".wav");
 
@@ -295,8 +317,14 @@ final class YandexAudioUploader {
             try (InputStream is = conn.getInputStream();
                  ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buf = new byte[8192];
+                long totalRead = 0L;
                 int read;
                 while ((read = is.read(buf)) != -1) {
+                    totalRead += read;
+                    if (totalRead > MAX_PLAYER_RESPONSE_BYTES) {
+                        throw new IOException("Player response exceeds "
+                                + MAX_PLAYER_RESPONSE_BYTES + " bytes");
+                    }
                     out.write(buf, 0, read);
                 }
                 jsonText = out.toString(StandardCharsets.UTF_8.name());
@@ -353,7 +381,10 @@ final class YandexAudioUploader {
             if (!clStr.isEmpty()) {
                 try {
                     contentLength = Long.parseLong(clStr);
-                } catch (NumberFormatException ignored) {}
+                } catch (NumberFormatException ex) {
+                    YandexVotLogger.log("Unparsable contentLength in player format, "
+                            + "treating size as unknown", ex);
+                }
             }
             String audioTrackId = audioTrackIdOf(fmt);
             AudioStreamInfo candidate = new AudioStreamInfo(url, userAgent, mime, bitrate, contentLength,
@@ -719,7 +750,8 @@ final class YandexAudioUploader {
 
     /**
      * Dynamic download URLs come from player responses and redirects: only HTTPS
-     * URLs on YouTube/Google CDN hosts are followed.
+     * URLs on googlevideo CDN hosts are followed (media streams for this feature
+     * are served from there; no other Google suffix is trusted).
      */
     static boolean isAllowedDownloadUrl(@Nullable String url) {
         if (url == null || url.isEmpty()) return false;
@@ -730,14 +762,14 @@ final class YandexAudioUploader {
             if (scheme == null || !scheme.equalsIgnoreCase("https")) return false;
             String host = uri.getHost();
             if (host == null || host.isEmpty()) return false;
+            // Media URLs come from player responses (googlevideo CDN hosts);
+            // the player endpoint itself is a fixed constant, not media, so no
+            // broad .googleapis.com/.google.com suffix is followed here.
             String lowerHost = host.toLowerCase(Locale.ROOT);
             return lowerHost.equals("googlevideo.com")
-                    || lowerHost.endsWith(".googlevideo.com")
-                    || lowerHost.endsWith(".googleapis.com")
-                    || lowerHost.endsWith(".youtubei.googleapis.com")
-                    || lowerHost.endsWith(".ytimg.com")
-                    || lowerHost.endsWith(".google.com");
-        } catch (Throwable ignored) {
+                    || lowerHost.endsWith(".googlevideo.com");
+        } catch (Exception ex) {
+            YandexVotLogger.log("Rejected malformed audio download URL", ex);
             return false;
         }
     }
@@ -746,7 +778,8 @@ final class YandexAudioUploader {
         try {
             String host = new URI(url).getHost();
             return host != null ? host : "<unknown>";
-        } catch (Throwable ignored) {
+        } catch (Exception ex) {
+            YandexVotLogger.log("Could not parse host of skipped media URL", ex);
             return "<unknown>";
         }
     }
@@ -830,7 +863,7 @@ final class YandexAudioUploader {
             boolean inputDone = false;
             boolean outputDone = false;
             boolean outputFormatLogged = false;
-            int noProgressCount = 0;
+            long eosStallSinceMs = -1L;
             int nextProgressPct = 25;
             long totalDataBytes = 0L;
             long lastProgressMs = System.currentTimeMillis();
@@ -900,7 +933,10 @@ final class YandexAudioUploader {
                             if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                                 pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING);
                             }
-                        } catch (IllegalStateException ignored) {}
+                        } catch (IllegalStateException ex) {
+                            YandexVotLogger.log("Decoder output format not ready yet, "
+                                    + "keeping input format", ex);
+                        }
                         YandexVotLogger.log("Decoder output format: rate=" + sampleRate
                                 + ", channels=" + channelCount + ", pcmEncoding=" + pcmEncoding);
                     }
@@ -1006,16 +1042,21 @@ final class YandexAudioUploader {
                 }
 
                 if (madeProgress) {
-                    noProgressCount = 0;
+                    eosStallSinceMs = -1L;
                     lastProgressMs = System.currentTimeMillis();
                 } else {
                     if (System.currentTimeMillis() - lastProgressMs > STALL_TIMEOUT_MS) {
                         throw new IOException("Transcode stalled: no decoder progress");
                     }
                     if (inputDone && outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                        noProgressCount++;
-                        if (noProgressCount >= 200) {
-                            YandexVotLogger.log("Decoder EOS timeout (200 empty iterations), finishing WAV");
+                        // EOS grace is a wall-clock budget, not an iteration
+                        // count: dequeue cadence varies with device load.
+                        long eosNowMs = System.currentTimeMillis();
+                        if (eosStallSinceMs < 0L) {
+                            eosStallSinceMs = eosNowMs;
+                        } else if (eosNowMs - eosStallSinceMs > DECODER_EOS_TIMEOUT_MS) {
+                            YandexVotLogger.log("Decoder EOS timeout ("
+                                    + DECODER_EOS_TIMEOUT_MS + "ms wall clock), finishing WAV");
                             outputDone = true;
                         }
                     }
@@ -1038,6 +1079,8 @@ final class YandexAudioUploader {
                 writeWavHeader(raf, totalDataBytes, TARGET_SAMPLE_RATE);
             }
         } finally {
+            // Cleanup only below: close/stop/release failures must never mask
+            // the transcode result, so they are deliberately not logged.
             if (bos != null) {
                 try {
                     bos.close();
@@ -1120,51 +1163,23 @@ final class YandexAudioUploader {
         long partLenLong = Math.min(UPLOAD_MIN_PART_BYTES, totalBytes - offset);
         int partLen = (int) partLenLong;
 
-        // Stream the part into the encoder in bounded chunks instead of holding the
-        // whole 5 MB part (plus its nested copies) in memory at once.
-        YandexProto.Encoder audioChunk = new YandexProto.Encoder();
-        if (partIndex > 0) {
-            audioChunk.writeVarintField(1, partIndex);
-        }
-        audioChunk.writeBytesFieldHeader(2, partLenLong);
-        raf.seek(offset);
-        long remaining = partLenLong;
-        byte[] streamBuffer = new byte[UPLOAD_STREAM_BUFFER_BYTES];
-        while (remaining > 0L) {
-            checkCancelled(cancelled);
-            int read = raf.read(streamBuffer, 0, (int) Math.min(streamBuffer.length, remaining));
-            if (read < 0) {
-                throw new IOException("Unexpected end of WAV file during upload");
-            }
-            audioChunk.writeRawBytes(streamBuffer, 0, read);
-            remaining -= read;
-        }
-        streamBuffer = null;
-
-        byte[] chunkBytes = audioChunk.toByteArray();
-        YandexProto.Encoder partialInfo = new YandexProto.Encoder();
-        partialInfo.writeBytesField(1, chunkBytes);
-        chunkBytes = null;
-        if (isLast) {
-            partialInfo.writeVarintField(2, totalParts);
-        }
-        partialInfo.writeStringField(3, fileId);
-        partialInfo.writeVarintField(4, 1L);
-        byte[] partialBytes = partialInfo.toByteArray();
-
-        YandexProto.Encoder req = new YandexProto.Encoder();
-        req.writeStringField(1, translationId);
-        req.writeStringField(2, videoUrl);
-        req.writeBytesField(4, partialBytes);
-        partialBytes = null;
-        byte[] body = req.toByteArray();
+        // The whole request (nested chunk -> partialInfo -> req) is written
+        // straight to the signing/connection streams: headers first (lengths
+        // are derivable from partLenLong, see uploadRequestLen), then the WAV
+        // part in bounded chunks. No intermediate toByteArray copies of the
+        // 5 MB part are materialized (peak was 16-21 MB with three copies).
+        YandexProto.BodyWriter writer = uploadBodyWriter(raf, offset, partLenLong,
+                partIndex, totalParts, isLast, fileId, videoUrl, translationId, cancelled);
+        long requestLen = uploadRequestLen(partIndex, totalParts, isLast,
+                fileId, videoUrl, translationId, partLenLong);
 
         IOException lastErr = null;
         for (int attempt = 0; attempt < MAX_UPLOAD_RETRIES; attempt++) {
             checkCancelled(cancelled);
             try {
                 YandexVotClient.Session session = sessionProvider.getSession();
-                byte[] replyBytes = sessionProvider.putProtobuf(PATH_AUDIO_UPLOAD, body, session);
+                byte[] replyBytes = sessionProvider.putProtobufStreaming(
+                        PATH_AUDIO_UPLOAD, requestLen, writer, session);
                 YandexVotLogger.log("Chunk " + (partIndex + 1) + "/" + totalParts
                         + " uploaded (HTTP 200, " + partLen + " bytes, reply=" + replyBytes.length + " bytes)");
                 if (isLast && replyBytes.length > 0) {
@@ -1194,6 +1209,104 @@ final class YandexAudioUploader {
     }
 
 
+    /**
+     * Builds the repeatable streaming body for one upload part:
+     * req{1=translationId, 2=videoUrl, 4=partialInfo{1=chunk{2=WAV part},
+     * 2=totalParts (last only), 3=fileId, 4=1}}. Each invocation seeks the WAV
+     * file back to the part offset, so retries and the client's sign-then-send
+     * double pass re-read the identical bytes.
+     */
+    static YandexProto.BodyWriter uploadBodyWriter(
+            RandomAccessFile raf,
+            long offset,
+            long partLenLong,
+            int partIndex,
+            int totalParts,
+            boolean isLast,
+            String fileId,
+            String videoUrl,
+            String translationId,
+            AtomicBoolean cancelled
+    ) {
+        long chunkLen = uploadChunkLen(partIndex, partLenLong);
+        long partialLen = uploadPartialInfoLen(partIndex, totalParts, isLast, fileId, partLenLong);
+        return out -> {
+            synchronized (raf) {
+                YandexProto.writeStringField(out, 1, translationId);
+                YandexProto.writeStringField(out, 2, videoUrl);
+                YandexProto.writeBytesFieldHeader(out, 4, partialLen);
+                YandexProto.writeBytesFieldHeader(out, 1, chunkLen);
+                if (partIndex > 0) {
+                    YandexProto.writeVarintField(out, 1, partIndex);
+                }
+                YandexProto.writeBytesFieldHeader(out, 2, partLenLong);
+                raf.seek(offset);
+                long remaining = partLenLong;
+                byte[] streamBuffer = new byte[UPLOAD_STREAM_BUFFER_BYTES];
+                while (remaining > 0L) {
+                    checkCancelled(cancelled);
+                    int read = raf.read(streamBuffer, 0,
+                            (int) Math.min(streamBuffer.length, remaining));
+                    if (read < 0) {
+                        throw new IOException("Unexpected end of WAV file during upload");
+                    }
+                    out.write(streamBuffer, 0, read);
+                    remaining -= read;
+                }
+                if (isLast) {
+                    YandexProto.writeVarintField(out, 2, totalParts);
+                }
+                YandexProto.writeStringField(out, 3, fileId);
+                YandexProto.writeVarintField(out, 4, 1L);
+            }
+        };
+    }
+
+    /** Length of the audioChunk message for one part (pure arithmetic). */
+    static long uploadChunkLen(int partIndex, long partLenLong) {
+        long len = 0L;
+        if (partIndex > 0) {
+            len += tagSize(1, 0) + YandexProto.varintSize(partIndex);
+        }
+        len += tagSize(2, 2) + YandexProto.varintSize(partLenLong) + partLenLong;
+        return len;
+    }
+
+    /** Length of the partialInfo message wrapping one chunk (pure arithmetic). */
+    static long uploadPartialInfoLen(int partIndex, int totalParts, boolean isLast,
+                                     String fileId, long partLenLong) {
+        long len = tagSize(1, 2)
+                + YandexProto.varintSize(uploadChunkLen(partIndex, partLenLong))
+                + uploadChunkLen(partIndex, partLenLong);
+        if (isLast) {
+            len += tagSize(2, 0) + YandexProto.varintSize(totalParts);
+        }
+        len += stringFieldLen(3, fileId);
+        len += tagSize(4, 0) + YandexProto.varintSize(1L);
+        return len;
+    }
+
+    /** Total length of the upload request body, i.e. the Content-Length to send. */
+    static long uploadRequestLen(int partIndex, int totalParts, boolean isLast,
+                                 String fileId, String videoUrl, String translationId,
+                                 long partLenLong) {
+        long partialLen = uploadPartialInfoLen(partIndex, totalParts, isLast, fileId, partLenLong);
+        return stringFieldLen(1, translationId)
+                + stringFieldLen(2, videoUrl)
+                + tagSize(4, 2)
+                + YandexProto.varintSize(partialLen)
+                + partialLen;
+    }
+
+    private static int tagSize(int fieldNumber, int wireType) {
+        return YandexProto.varintSize(((long) fieldNumber << 3) | wireType);
+    }
+
+    private static long stringFieldLen(int fieldNumber, String value) {
+        int utf8Len = value.getBytes(StandardCharsets.UTF_8).length;
+        return (long) tagSize(fieldNumber, 2) + YandexProto.varintSize(utf8Len) + utf8Len;
+    }
+
     private static void showStepToast(AtomicBoolean cancelled, String message) {
         if (cancelled.get() || Thread.currentThread().isInterrupted()) return;
         Utils.runOnMainThread(() -> {
@@ -1210,6 +1323,8 @@ final class YandexAudioUploader {
     }
 
     private static void deleteQuietly(@Nullable File file) {
+        // Cleanup only: temp-file deletion at the end of an upload must never
+        // mask the upload result.
         if (file != null && file.exists()) {
             //noinspection ResultOfMethodCallIgnored
             file.delete();

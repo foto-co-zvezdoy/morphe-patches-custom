@@ -27,6 +27,9 @@ final class YandexTokenUtils {
             pct = Math.max(0, Math.min(20, pct));
             return pct / 100.0f;
         } catch (NumberFormatException ignored) {
+            // Defined pure fallback (not a swallowed failure): an unparsable
+            // stored percent means 0% duck volume. This runs on the settings
+            // read path, so logging here would flood the log on every tick.
             return 0.0f;
         }
     }

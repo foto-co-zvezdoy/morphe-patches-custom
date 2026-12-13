@@ -9,6 +9,7 @@ package app.morphe.patches.youtube.video.yandexvot
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.patch.PatchException
+import app.morphe.patcher.patch.classDefForEach
 import app.morphe.patcher.patch.mutableClassDefByOrNull
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourceFile
@@ -430,6 +431,36 @@ private fun validateAddOnApi() {
     if (missing.isNotEmpty()) {
         throw PatchException(
             "AddOnApi injection points are missing in dex: ${missing.joinToString(", ")}. " +
+                "Please enable official Morphe patches alongside Yandex VOT patches."
+        )
+    }
+
+    // Definitions alone are not enough: the official patches must also have
+    // injected CALLS to these injection points into the patched app (without
+    // them the add-on never receives events). Verification only - this scan
+    // never modifies a class. (A hand scan is used instead of a Fingerprint
+    // because the call sites live in unrelated app methods owned by several
+    // host patches; there is no single method to fingerprint.)
+    val foundCalls = mutableSetOf<String>()
+    classDefForEach { classDef ->
+        if (foundCalls.size < requiredMethods.size) {
+            classDef.methods.forEach { method ->
+                method.implementation?.instructions?.forEach { instruction ->
+                    val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
+                    if (reference != null &&
+                        reference.definingClass == EXTENSION_ADD_ON_API_CLASS_DESCRIPTOR &&
+                        reference.name in requiredMethods
+                    ) {
+                        foundCalls.add(reference.name)
+                    }
+                }
+            }
+        }
+    }
+    val missingCalls = requiredMethods.filter { it !in foundCalls }
+    if (missingCalls.isNotEmpty()) {
+        throw PatchException(
+            "AddOnApi injection calls are missing in dex: ${missingCalls.joinToString(", ")}. " +
                 "Please enable official Morphe patches alongside Yandex VOT patches."
         )
     }

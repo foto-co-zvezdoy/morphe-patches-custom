@@ -21,9 +21,11 @@ import android.text.Spanned;
 
 import androidx.annotation.Nullable;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -56,12 +58,13 @@ public final class LinkSanitizer {
 
     private static final String TRAILING_PUNCTUATION = ".!?,;:)]}'\"";
 
-    private static final Set<String> EXACT_TRACKING_PARAMS = Set.of(
+    // HashSet/Arrays.asList instead of the Java 9 factory: it is not available on API 26.
+    private static final Set<String> EXACT_TRACKING_PARAMS = new HashSet<>(Arrays.asList(
             "si",
             "is",
             "pp",
             "feature"
-    );
+    ));
 
     private static final int MAX_INTENT_DEPTH = 3;
 
@@ -99,7 +102,9 @@ public final class LinkSanitizer {
             if (clipToWrite != clip) {
                 try {
                     cm.setPrimaryClip(clip);
-                } catch (RuntimeException ignored) {
+                } catch (RuntimeException retryEx) {
+                    Logger.printDebug(() -> "Retry setPrimaryClip with original clip failed: "
+                            + retryEx.getMessage());
                 }
             }
         }
@@ -162,9 +167,25 @@ public final class LinkSanitizer {
         return SmartUtilsSettings.isLinkSanitizerEnabled();
     }
 
+    /**
+     * Deep-copies the extras bundle on top of the Intent copy constructor: the constructor
+     * alone shallow-copies the bundle, so {@code putExtra} on the copy could otherwise mutate
+     * the foreign original. Nested intent values inside the bundle are still cloned again by
+     * {@link #sanitizeIntentInternal} before any mutation.
+     */
     @Nullable
     private static Intent copyOf(@Nullable Intent intent) {
-        return intent == null ? null : new Intent(intent);
+        if (intent == null) return null;
+        Intent copy = new Intent(intent);
+        try {
+            Bundle extras = intent.getExtras();
+            if (extras != null) {
+                copy.replaceExtras(new Bundle(extras));
+            }
+        } catch (RuntimeException ex) {
+            Logger.printDebug(() -> "Failed to copy intent extras: " + ex.getMessage());
+        }
+        return copy;
     }
 
     private static void sanitizeOwnedIntent(@Nullable Intent ownedIntent) {
@@ -280,7 +301,7 @@ public final class LinkSanitizer {
             try {
                 Intent nestedIntent = getParcelableExtraCompat(intent, Intent.EXTRA_INTENT, Intent.class);
                 if (nestedIntent != null) {
-                    Intent nestedCopy = new Intent(nestedIntent);
+                    Intent nestedCopy = copyOf(nestedIntent);
                     if (sanitizeIntentInternal(nestedCopy, depth + 1)) {
                         intent.putExtra(Intent.EXTRA_INTENT, nestedCopy);
                         modified = true;
@@ -296,7 +317,7 @@ public final class LinkSanitizer {
                     Parcelable[] updatedIntents = null;
                     for (int i = 0; i < initialIntents.length; i++) {
                         if (initialIntents[i] instanceof Intent initialIntent) {
-                            Intent initialCopy = new Intent(initialIntent);
+                            Intent initialCopy = copyOf(initialIntent);
                             if (sanitizeIntentInternal(initialCopy, depth + 1)) {
                                 if (updatedIntents == null) {
                                     updatedIntents = initialIntents.clone();
@@ -398,7 +419,7 @@ public final class LinkSanitizer {
             Intent newIntent = origIntent;
             if (origIntent != null) {
                 // Never mutate the foreign intent referenced by the original clip item.
-                Intent intentCopy = new Intent(origIntent);
+                Intent intentCopy = copyOf(origIntent);
                 if (sanitizeIntentInternal(intentCopy, 0)) {
                     newIntent = intentCopy;
                     itemChanged = true;
@@ -494,16 +515,51 @@ public final class LinkSanitizer {
     @Nullable
     public static String sanitizeUrl(@Nullable String url) {
         if (url == null || url.isEmpty()) return url;
-        boolean htmlEscaped = url.contains("&amp;");
-        String work = htmlEscaped ? url.replace("&amp;", "&") : url;
+        String work = decodeHtmlAmpersands(url);
+        boolean htmlEscaped = !work.equals(url);
         String result = sanitizeUrlInternal(work);
         // Nothing was stripped: return the original verbatim (still HTML-escaped),
         // instead of leaking the decoded working copy.
         if (result.equals(work)) return url;
         if (htmlEscaped) {
-            result = result.replace("&", "&amp;");
+            result = reEncodeHtmlQuery(result);
         }
         return result;
+    }
+
+    /**
+     * Decodes every case-insensitive {@code &amp;} variant ({@code &AMP;}, {@code &Amp;}, ...)
+     * to {@code &} so HTML-escaped queries can be parsed as plain queries.
+     */
+    private static String decodeHtmlAmpersands(String url) {
+        String lower = url.toLowerCase(Locale.ROOT);
+        int first = lower.indexOf("&amp;");
+        if (first < 0) return url;
+        StringBuilder sb = new StringBuilder(url.length());
+        int copied = 0;
+        int found = first;
+        while (found >= 0) {
+            sb.append(url, copied, found).append('&');
+            copied = found + "&amp;".length();
+            found = lower.indexOf("&amp;", copied);
+        }
+        sb.append(url, copied, url.length());
+        return sb.toString();
+    }
+
+    /**
+     * Re-encodes {@code &} separators inside the query segment only. The fragment (from the
+     * first {@code #} on) is left untouched, so a plain {@code &} there stays plain.
+     */
+    private static String reEncodeHtmlQuery(String url) {
+        int fragmentStart = url.indexOf('#');
+        int queryStart = url.indexOf('?');
+        if (queryStart < 0 || (fragmentStart >= 0 && fragmentStart < queryStart)) return url;
+        int queryEnd = fragmentStart >= 0 ? fragmentStart : url.length();
+        String head = url.substring(0, queryStart + 1);
+        String query = url.substring(queryStart + 1, queryEnd);
+        String fragment = fragmentStart >= 0 ? url.substring(fragmentStart) : "";
+        return head + query.replace("&", "&amp;") + fragment;
     }
 
     private static String sanitizeUrlInternal(String url) {
@@ -565,8 +621,10 @@ public final class LinkSanitizer {
 
     private static String decodeQueryName(String name) {
         try {
-            return URLDecoder.decode(name, StandardCharsets.UTF_8);
-        } catch (IllegalArgumentException ex) {
+            // The (String, Charset) overload needs API 33; the name overload exists on API 26.
+            return URLDecoder.decode(name, "UTF-8");
+        } catch (IllegalArgumentException | UnsupportedEncodingException ex) {
+            // Broken percent-encoding (e.g. "%zz"): keep the name as-is, it is not a tracker.
             return name;
         }
     }

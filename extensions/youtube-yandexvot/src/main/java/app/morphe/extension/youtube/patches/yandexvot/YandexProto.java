@@ -10,6 +10,8 @@ package app.morphe.extension.youtube.patches.yandexvot;
 import androidx.annotation.Nullable;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +30,60 @@ final class YandexProto {
     private static final int WIRE_FIXED32 = 5;
 
     private YandexProto() {}
+
+    /**
+     * A repeatable protobuf body writer: each {@link #writeTo} call must emit
+     * exactly the same byte sequence (implementations seek their source file
+     * first), so callers can run it twice - once into a hashing stream to sign
+     * the body, once into the connection - without holding the body in memory.
+     */
+    interface BodyWriter {
+        void writeTo(OutputStream out) throws IOException;
+    }
+
+    /** Number of bytes the unsigned varint encoding of {@code value} occupies. */
+    static int varintSize(long value) {
+        int size = 1;
+        long remaining = value;
+        while ((remaining & ~0x7FL) != 0L) {
+            size++;
+            remaining >>>= 7;
+        }
+        return size;
+    }
+
+    static void writeVarint(OutputStream out, long value) throws IOException {
+        long remaining = value;
+        while ((remaining & ~0x7FL) != 0L) {
+            out.write((int) ((remaining & 0x7FL) | 0x80L));
+            remaining >>>= 7;
+        }
+        out.write((int) remaining);
+    }
+
+    static void writeTag(OutputStream out, int fieldNumber, int wireType) throws IOException {
+        writeVarint(out, ((long) fieldNumber << 3) | wireType);
+    }
+
+    static void writeVarintField(OutputStream out, int fieldNumber, long value) throws IOException {
+        writeTag(out, fieldNumber, WIRE_VARINT);
+        writeVarint(out, value);
+    }
+
+    /** Writes only the tag and length prefix of a length-delimited field. */
+    static void writeBytesFieldHeader(OutputStream out, int fieldNumber, long length)
+            throws IOException {
+        writeTag(out, fieldNumber, WIRE_LENGTH_DELIMITED);
+        writeVarint(out, length);
+    }
+
+    /** Writes a (small) string field directly - headers only, bodies stream separately. */
+    static void writeStringField(OutputStream out, int fieldNumber, String value)
+            throws IOException {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        writeBytesFieldHeader(out, fieldNumber, bytes.length);
+        out.write(bytes);
+    }
 
     static final class Encoder {
         private final ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -111,11 +167,21 @@ final class YandexProto {
 
         @Nullable
         String getString(int fieldNumber) {
-            FieldValue fv = fields.get(fieldNumber);
-            if (fv == null || fv.wireType != WIRE_LENGTH_DELIMITED || fv.bytes == null) {
+            byte[] bytes = getBytes(fieldNumber);
+            if (bytes == null) {
                 return null;
             }
-            return new String(fv.bytes, StandardCharsets.UTF_8);
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+
+        /** Raw bytes of a length-delimited field, or null when absent/not delimited. */
+        @Nullable
+        byte[] getBytes(int fieldNumber) {
+            FieldValue fv = fields.get(fieldNumber);
+            if (fv == null || fv.wireType != WIRE_LENGTH_DELIMITED) {
+                return null;
+            }
+            return fv.bytes;
         }
 
         boolean hasField(int fieldNumber) {

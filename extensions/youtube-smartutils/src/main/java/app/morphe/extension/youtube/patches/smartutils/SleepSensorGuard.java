@@ -86,9 +86,12 @@ public final class SleepSensorGuard {
             new MotionActivityWindow(MOTION_WINDOW_MS, MOTION_MIN_EVENTS);
 
     private static volatile boolean initialized;
+    private static volatile boolean initScheduled;
     private static boolean lifecycleRegistered;
     private static boolean sensorRegistered;
     private static boolean isPlaying;
+    /** Whether the previous evaluation saw an excluded player type (Shorts/preview/VR/NONE). */
+    private static boolean prevExcludedPlayerType;
 
     private static boolean hasLastAccel;
     private static float lastX;
@@ -266,8 +269,11 @@ public final class SleepSensorGuard {
                 Logger.printException(() -> "SleepSensorGuard pause verification failure", ex);
                 // evaluateMonitoringState below may immediately start a fresh fade because
                 // the idle baseline is old; restore first so that fade cannot persist the
-                // already-lowered (0) volume as the "original" volume.
+                // already-lowered (0) volume as the "original" volume, and reset the idle
+                // baseline like the still-playing branch above so no immediate fade starts.
                 restoreSavedVolumeNow();
+                lastActivityRealtimeMs = SystemClock.elapsedRealtime();
+                idleBaselineInitialized = true;
             }
             evaluateMonitoringState();
         }
@@ -276,41 +282,72 @@ public final class SleepSensorGuard {
     private SleepSensorGuard() {}
 
     static void init() {
-        if (initialized) return;
-        initialized = true;
-        Utils.runOnMainThreadNowOrLater(SleepSensorGuard::initOnMainThread);
+        if (initialized || initScheduled) return;
+        try {
+            initScheduled = true;
+            Utils.runOnMainThreadNowOrLater(() -> {
+                if (initOnMainThread()) {
+                    initialized = true;
+                } else {
+                    // Body failed (already logged): allow a later init() call to retry.
+                    initScheduled = false;
+                }
+            });
+        } catch (Throwable ex) {
+            initScheduled = false;
+            Logger.printException(() -> "SleepSensorGuard main-thread init failure", ex);
+        }
     }
 
-    private static void initOnMainThread() {
+    private static boolean initOnMainThread() {
+        try {
+            registerLifecycleCallbacksIfNeeded();
+
+            restorePersistedVolumeIfNeeded();
+
+            Activity currentActivity = Utils.getActivity();
+            if (currentActivity != null && !currentActivity.isFinishing() && !currentActivity.isDestroyed()) {
+                Window window = currentActivity.getWindow();
+                if (window != null && window.getDecorView().getWindowVisibility() == View.VISIBLE) {
+                    resumedActivities.add(currentActivity);
+                }
+            }
+
+            try {
+                AddOnApi.addVideoStateListener(SleepSensorGuard::onVideoStateChanged);
+            } catch (Throwable ex) {
+                Logger.printException(() -> "SleepSensorGuard video-state listener registration failure", ex);
+            }
+            isPlaying = VideoState.getCurrent() == VideoState.PLAYING;
+            // The one baseline reset at init; first monitoring start only sets it if init raced it.
+            lastActivityRealtimeMs = SystemClock.elapsedRealtime();
+            idleBaselineInitialized = true;
+            evaluateMonitoringState();
+            return true;
+        } catch (Throwable ex) {
+            Logger.printException(() -> "SleepSensorGuard initOnMainThread failure", ex);
+            return false;
+        }
+    }
+
+    /**
+     * Registers the activity lifecycle callbacks if a context is available yet. Called from
+     * init and retried from {@link #evaluateMonitoringState()} for the case where the context
+     * was still null at init time.
+     */
+    private static void registerLifecycleCallbacksIfNeeded() {
+        if (lifecycleRegistered) return;
         Context context = Utils.getContext();
-        if (context != null && !lifecycleRegistered) {
-            Context appContext = context.getApplicationContext();
-            if (appContext instanceof Application app) {
+        if (context == null) return;
+        Context appContext = context.getApplicationContext();
+        if (appContext instanceof Application app) {
+            try {
                 app.registerActivityLifecycleCallbacks(LIFECYCLE_CALLBACKS);
                 lifecycleRegistered = true;
+            } catch (Throwable ex) {
+                Logger.printException(() -> "SleepSensorGuard lifecycle registration failure", ex);
             }
         }
-
-        restorePersistedVolumeIfNeeded();
-
-        Activity currentActivity = Utils.getActivity();
-        if (currentActivity != null && !currentActivity.isFinishing() && !currentActivity.isDestroyed()) {
-            Window window = currentActivity.getWindow();
-            if (window != null && window.getDecorView().getWindowVisibility() == View.VISIBLE) {
-                resumedActivities.add(currentActivity);
-            }
-        }
-
-        try {
-            AddOnApi.addVideoStateListener(SleepSensorGuard::onVideoStateChanged);
-        } catch (Throwable ex) {
-            Logger.printException(() -> "SleepSensorGuard video-state listener registration failure", ex);
-        }
-        isPlaying = VideoState.getCurrent() == VideoState.PLAYING;
-        // The one baseline reset at init; first monitoring start only sets it if init raced it.
-        lastActivityRealtimeMs = SystemClock.elapsedRealtime();
-        idleBaselineInitialized = true;
-        evaluateMonitoringState();
     }
 
     /**
@@ -376,15 +413,16 @@ public final class SleepSensorGuard {
 
     /**
      * Excludes Shorts and inline feed previews (and VR): auto-sleep must not pause those,
-     * and a Short playing over a regular video (HIDDEN) must not fade the regular video.
+     * and a Short playing over a regular video (NONE/HIDDEN) must not fade the regular video.
      */
     private static boolean isExcludedPlayerType() {
         try {
             if (ShortsPlayerState.isOpen()) return true;
             PlayerType playerType = PlayerType.getCurrent();
-            return playerType == PlayerType.INLINE_MINIMAL
-                    || playerType == PlayerType.HIDDEN
-                    || playerType == PlayerType.VIRTUAL_REALITY_FULLSCREEN;
+            return playerType != null
+                    && (playerType.isNoneOrHidden()
+                    || playerType == PlayerType.INLINE_MINIMAL
+                    || playerType == PlayerType.VIRTUAL_REALITY_FULLSCREEN);
         } catch (Throwable ex) {
             if (!playerTypeLookupFailedLogged) {
                 playerTypeLookupFailedLogged = true;
@@ -429,6 +467,18 @@ public final class SleepSensorGuard {
     }
 
     private static void evaluateMonitoringState() {
+        // Context may have been null at init; retry lifecycle registration.
+        registerLifecycleCallbacksIfNeeded();
+
+        boolean excludedNow = isExcludedPlayerType();
+        if (prevExcludedPlayerType && !excludedNow) {
+            // Returning from an excluded player (Shorts/preview/VR/NONE): the idle time
+            // spent there must not count towards the timeout, so reset the baseline via
+            // the existing first-monitoring-start path below.
+            idleBaselineInitialized = false;
+        }
+        prevExcludedPlayerType = excludedNow;
+
         boolean shouldMonitor = shouldMonitorNow();
 
         if (!shouldMonitor) {
@@ -595,7 +645,8 @@ public final class SleepSensorGuard {
         SharedPreferences prefs = getVolumePrefs();
         if (prefs == null) return;
         try {
-            prefs.edit().remove(KEY_SAVED_VOLUME).apply();
+            // Rare path: commit synchronously so the cleared volume survives process death.
+            prefs.edit().remove(KEY_SAVED_VOLUME).commit();
         } catch (Throwable ex) {
             Logger.printDebug(() -> "Failed to clear persisted saved volume: " + ex.getMessage());
         }

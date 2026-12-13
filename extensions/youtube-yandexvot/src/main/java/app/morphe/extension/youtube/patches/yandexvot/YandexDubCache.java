@@ -37,6 +37,8 @@ final class YandexDubCache {
     /** Stale partial downloads are swept after a day. */
     static final long STALE_PART_AGE_MS = 24L * 60L * 60L * 1000L;
     static final int MAX_FILES = 5;
+    /** Total-size ceiling for completed dub files (~1 GiB); oldest are evicted first. */
+    static final long MAX_TOTAL_BYTES = 1L << 30;
 
     private YandexDubCache() {}
 
@@ -52,6 +54,43 @@ final class YandexDubCache {
 
     static boolean isValidCacheFile(@Nullable File file) {
         return file != null && file.isFile() && file.length() > MIN_VALID_BYTES;
+    }
+
+    /**
+     * Pure MP3 container signature check over the first bytes of a download:
+     * an {@code ID3} tag header, or an MPEG frame sync ({@code 0xFF} followed by
+     * a byte whose top three bits are set, {@code 0xFFE*}). Anything else (an HTML
+     * error page, a JSON error body, a redirect stub) must never be renamed onto
+     * the cache file, or every later visit would replay the poisoned file.
+     */
+    static boolean hasMp3Signature(@Nullable byte[] header, int length) {
+        if (header == null) return false;
+        int available = Math.min(Math.max(length, 0), header.length);
+        if (available >= 3
+                && header[0] == 'I' && header[1] == 'D' && header[2] == '3') {
+            return true;
+        }
+        return available >= 2
+                && (header[0] & 0xFF) == 0xFF
+                && (header[1] & 0xE0) == 0xE0;
+    }
+
+    /**
+     * How many of the oldest files (sizes given oldest-first) must be evicted so
+     * the remaining total fits {@code maxTotalBytes}. Pure, for sweep tests.
+     */
+    static int countEvictionsForByteCap(long[] sizesOldestFirst, long maxTotalBytes) {
+        if (sizesOldestFirst == null) return 0;
+        long total = 0L;
+        for (long size : sizesOldestFirst) {
+            total += Math.max(0L, size);
+        }
+        int evictions = 0;
+        while (total > maxTotalBytes && evictions < sizesOldestFirst.length) {
+            total -= Math.max(0L, sizesOldestFirst[evictions]);
+            evictions++;
+        }
+        return evictions;
     }
 
     /**
@@ -87,6 +126,20 @@ final class YandexDubCache {
             for (int i = 0; i < excess; i++) {
                 if (completed.get(i).delete()) deleted++;
             }
+            completed.subList(0, excess).clear();
+        }
+        // Byte cap: five 512 MB dubs would still be 2.5 GB, so evict oldest
+        // first until the remaining completed files fit the total ceiling.
+        if (!completed.isEmpty()) {
+            completed.sort(Comparator.comparingLong(File::lastModified));
+            long[] sizes = new long[completed.size()];
+            for (int i = 0; i < sizes.length; i++) {
+                sizes[i] = completed.get(i).length();
+            }
+            int evictions = countEvictionsForByteCap(sizes, MAX_TOTAL_BYTES);
+            for (int i = 0; i < evictions; i++) {
+                if (completed.get(i).delete()) deleted++;
+            }
         }
         return deleted;
     }
@@ -101,8 +154,10 @@ final class YandexDubCache {
                 out.append(Character.forDigit(b & 0xF, 16));
             }
             return out.toString();
-        } catch (NoSuchAlgorithmException ignored) {
-            // SHA-256 is mandated on Android/JVM; this is only a defensive fallback.
+        } catch (NoSuchAlgorithmException ex) {
+            // SHA-256 is mandated on Android/JVM; this fallback is unreachable in
+            // practice, but it is logged instead of silently degrading the key.
+            YandexVotLogger.log("SHA-256 unavailable, cache key falls back to hashCode", ex);
             return Integer.toHexString(input.hashCode());
         }
     }
